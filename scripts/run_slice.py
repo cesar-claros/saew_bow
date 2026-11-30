@@ -42,6 +42,7 @@ Read a stored run again (NumPy and Polars only)::
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -53,6 +54,9 @@ def _say(text: str) -> None:
 
 
 def _run(args: argparse.Namespace) -> None:
+    if args.command == "final":
+        # The gradient cell asks Torch for deterministic algorithms; cuBLAS needs this setting for them.
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     from eeg_compare.data.dataset import ReaderOptions, TUEVReader
     from eeg_compare.data.manifest import load_manifest
     from eeg_compare.data.provenance import file_hash

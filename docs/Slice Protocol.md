@@ -875,6 +875,8 @@ Both heads are used, with one forest seed: in step 2 the seeds of the forest dif
 
 `SR-L5` takes 24,000 steps of Adam with a learning rate of 0.001 and 8 segments per step, which is about 15 passes over the plan intervals of a fold. Stage 2 used 12,000 steps of 2 segments; the larger budget is my choice, so that a negative result is not a result of a short fit. The report gives, for every fit, the share of the loss decrease that it had at three quarters of its steps. The budget counts as enough if this share is 0.95 or more for every fit. If it is not, the result of `SR-L5` carries the label "budget not shown to be enough". The label does not reopen the work.
 
+Amendment of 2026-11-30, after the smoke run and before the full run: the share is measured on the residual of every pass, and not on the loss of single steps. The residual of a pass is the share of the signal power that the pass leaves. The rule keeps its form: the residual must have 0.95 of its decrease, from the first pass to the last, at three quarters of the passes (pass 12 of 15). Reason: the loss of one step depends mostly on which 8 segments it holds. In the smoke run, the mean loss over 2% of the steps moved between 0.9 and 4.5 inside one pass, with no trend, so the first form of the measure could not show anything.
+
 The alternating cells keep the budget of step 3 (at most 100 passes, tolerance 1e-4).
 
 ### 21.6 Predictions
@@ -898,6 +900,8 @@ Fixed before the run.
 4. **Counts.** The tokens of a context equal the numbers of section 7.
 5. **Determinism.** Fold 0 is computed twice: equal predicted classes in the six-class task, and equal scores in the recording test, with a report by arm and by head.
 
+Amendment of 2026-11-30, after the smoke run and before the full run. In the smoke run all arms but `SR-L5` repeat in every digit, and `SR-L5` does not: the Adam fit on the GPU is not exactly repeatable. The fit now asks Torch for deterministic algorithms. If `SR-L5` still differs in the full run, the gate is recorded as failed for that arm alone. Its repeat difference is then reported with its result (the share of predicted classes that differ, and the difference of its values on fold 0), and its result is read as a mean over 3 seeds with that spread. The other arms must repeat exactly. This does not reopen the work.
+
 ### 21.8 Build and commands
 
 Built on 2026-11-30; the static checks pass. On the HPC at commit `d8c27c3`, 278 of 279 tests pass. The one failure was a defect of the rules function: a gradient fit whose loss trace did not decrease has no share, the stored report holds that as an empty value, and the function compared it with a number. The short fit of the test (30 steps) gave such a trace. The function now counts an empty share as a budget that is not shown to be enough, and two tests cover it. This correction has not run.
@@ -910,7 +914,16 @@ Built on 2026-11-30; the static checks pass. On the HPC at commit `d8c27c3`, 278
 | `scripts/run_slice.py` | `final` runs or continues the step; `read` prints its report |
 | `tests/test_slice_final.py` | 4 tests |
 
-My estimate of the cost is 3 to 4.5 hours. It rests on a time of a gradient step that I do not know; the smoke run measures it. The run is stored fold by fold, and the same command continues it.
+**Smoke run of 2026-11-30** (commit `0734ef3`, root `artifacts/slice-final-smoke`: 8 atoms, one seed, 5 passes, one pass of the gradient cell, 20 trees; 7.1 minutes). I have no test output for this commit.
+
+- **Gates 2, 3 and 5 pass,** and the report prints.
+- **The determinism gate fails for `SR-L5` alone.** The seven other arms, the prior and the null repeat in every digit on both targets. For `SR-L5`, 195 of 10,520 predicted classes differ (1.9%), and its accuracy on fold 0 differs by 0.001 to 0.002. So the effect on a result is small, but the fit does not repeat. The amendment of section 21.7 holds what follows.
+- **Time of a gradient step:** 10 to 12 ms with 8 segments at 8 atoms. A pass has about 1,630 steps.
+- **The budget measure could not work** in its first form; the amendment of section 21.5 changes it.
+- **The alternating multichannel fit** takes 0.4 s per pass at 8 atoms.
+- **Not results:** all scores of this run.
+
+My estimate of the cost of the full run is 4 to 5 hours: for each of 6 fold computations, 3 gradient fits of 6 to 10 minutes, about 16 minutes of heads and about 4 minutes of other fits. The run is stored fold by fold, and the same command continues it.
 
 ```bash
 python -m pytest -q

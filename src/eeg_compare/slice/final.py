@@ -20,8 +20,10 @@ The run is stored fold by fold, as the run of step 3. ``measure_final`` and
 
 from __future__ import annotations
 
+import math
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -42,9 +44,9 @@ __all__ = [
     "SLICE_MARGIN",
     "evaluate_final",
     "final_fold",
-    "loss_shares",
     "measure_final",
     "render_final",
+    "residual_shares",
     "run_final",
 ]
 
@@ -56,24 +58,38 @@ SLICE_MARGIN = 0.033
 SCHEMA_VERSION = 1
 
 
-def loss_shares(losses: list[float]) -> dict[str, float | None]:
-    """The level of a loss trace at its start, half, three quarters and end, and the share of the decrease at three quarters.
+def residual_shares(residuals: Sequence[float]) -> dict[str, float | None]:
+    """The residual of a gradient fit after its first pass, at three quarters of its passes and after its last pass.
 
-    A level is the mean of 2% of the steps. The share is the decrease from the
-    start to three quarters of the steps, over the decrease from the start to
-    the end. A share near 1 says that the last quarter changed little. The share
-    is ``None`` when the trace is not lower at its end than at its start.
+    A residual is the share of the signal power that a pass over the training
+    segments leaves. ``share`` is the decrease from the first pass to three
+    quarters of the passes, over the decrease from the first pass to the last.
+    A share near 1 says that the last quarter changed little. It is ``None``
+    for a fit of fewer than four passes, or when the residual did not decrease.
     """
-    values = np.asarray(losses, dtype=np.float64)
-    width = max(1, values.size // 50)
+    values = [float(value) for value in residuals]
+    first, late, last = values[0], values[math.ceil(0.75 * len(values)) - 1], values[-1]
+    share = (first - late) / (first - last) if len(values) >= 4 and first > last else None
+    return {"residual_first": first, "residual_three_quarters": late, "residual_last": last, "share": share}
 
-    def level(position: float) -> float:
-        first = min(max(int(position * values.size) - width // 2, 0), values.size - width)
-        return float(values[first : first + width].mean())
 
-    start, half, late, end = level(0.0), level(0.5), level(0.75), float(values[-width:].mean())
-    share = (start - late) / (start - end) if start > end else None
-    return {"loss_start": start, "loss_half": half, "loss_three_quarters": late, "loss_end": end, "share": share}
+@contextmanager
+def _deterministic() -> Iterator[None]:
+    """Ask Torch for deterministic algorithms inside the block, and restore its settings after it."""
+    import torch
+
+    enabled, warn_only = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
+    cudnn = (torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = True, False
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+        torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = cudnn
 
 
 def _sets(
@@ -173,7 +189,11 @@ def _sets(
         yield "SR-start", seed, counts("SR-start", tokens, n_atoms)
         began = time.perf_counter()
         order = _seed("order", fold, seed) % 2**31
-        trained = fit_cell("SR-L5", intervals, factors, multi, gradient, seed=order, device=settings.device)
+        with _deterministic():
+            trained = fit_cell("SR-L5", intervals, factors, multi, gradient, seed=order, device=settings.device)
+        assert trained.model is not None
+        history = trained.model.history
+        residuals = [float(row["residual_frac"]) for row in history]
         record["gradient_fits"].append(
             {
                 "arm": "SR-L5",
@@ -181,7 +201,10 @@ def _sets(
                 "steps": int(trained.record["steps"]),
                 "epochs": int(trained.record["epochs"]),
                 "seconds": time.perf_counter() - began,
-                **loss_shares(trained.record["step_losses"]),
+                **residual_shares(residuals),
+                "residuals": residuals,
+                "effective_atoms": float(history[-1]["n_effective_atoms"]),
+                "atoms_never_won": float(history[-1]["n_atoms_never_won"]),
             }
         )
         tokens = both(lambda rows, model=trained: model_tokens(rows, model, settings.device))
@@ -346,7 +369,7 @@ def measure_final(root: Path, data: RunData, margin: float, n_draws: int = 2000,
         (paired differences: a method against the spectral control, against its
         start, and against another method), ``recording`` (the recording test:
         its rows and the same differences by class), and ``budget`` (the share
-        of the loss decrease at three quarters of the steps of every gradient fit).
+        of the residual decrease at three quarters of the passes of every gradient fit).
     """
     scores = _Scores(data, n_draws, seed)
     learned = [pair[0] for pair in METHODS.values()]
@@ -382,8 +405,8 @@ def evaluate_final(numbers: dict[str, Any]) -> dict[str, Any]:
         target, and its ``outcome``: ``beats_band_power``, ``learning_adds`` or
         ``no_advantage``. ``overall`` is ``advantage`` if a method beats band
         power, else ``no_advantage``. ``budget_enough`` says whether every
-        gradient fit had the share ``BUDGET_SHARE`` of its loss decrease at
-        three quarters of its steps.
+        gradient fit had the share ``BUDGET_SHARE`` of its residual decrease at
+        three quarters of its passes.
     """
     margin = float(numbers["margin"])
 
@@ -470,21 +493,24 @@ def render_final(numbers: dict[str, Any], outcomes: dict[str, Any]) -> str:
     lines += [
         "",
         f"Recording test gates: null {null}; determinism largest difference {gate['largest']:.2e}"
-        + "".join(f", {head} {value:.2e}" for head, value in gate.get("by_head", {}).items()),
+        + "".join(f", {head} {value:.2e}" for head, value in gate.get("by_head", {}).items())
+        + "".join(f"; {arm} differs by {value:.2e}" for arm, value in gate.get("by_arm", {}).items() if value > 0),
         "",
-        "Gradient fits (SR-L5): share of the loss decrease at three quarters of the steps",
+        "Gradient fits (SR-L5): residual by pass, and the share of its decrease at three quarters of the passes",
     ]
     lines += _table(
-        ["seed", "steps", "epochs", "seconds", "loss start", "loss end", "share"],
+        ["seed", "steps", "passes", "seconds", "first", "three quarters", "last", "share", "effective atoms"],
         [
             [
                 str(row["seed"]),
                 str(row["steps"]),
                 str(row["epochs"]),
                 f"{row['seconds']:.0f}",
-                f"{row['loss_start']:.4f}",
-                f"{row['loss_end']:.4f}",
+                f"{row['residual_first']:.3f}",
+                f"{row['residual_three_quarters']:.3f}",
+                f"{row['residual_last']:.3f}",
                 "none" if row["share"] is None else f"{row['share']:.3f}",
+                f"{row['effective_atoms']:.1f}",
             ]
             for row in numbers["gradient_fits"]
         ],

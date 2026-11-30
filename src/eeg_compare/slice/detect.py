@@ -209,22 +209,25 @@ def detection_frame(
 
 
 def compare_pairs(first: pl.DataFrame, second: pl.DataFrame) -> dict[str, Any]:
-    """The determinism gate on two computations of a fold: are all scores equal, and the largest difference by head."""
+    """The determinism gate on two computations of a fold: are all scores equal, and the largest difference by head and by arm."""
     scores = ["score_event", "score_control"]
     same = first.height == second.height and first.select(KEYS).equals(second.select(KEYS))
     by_head: dict[str, float] = {}
+    by_arm: dict[str, float] = {}
     if same:
         delta = first.select(
-            "head", pl.max_horizontal([(pl.col(name) - second[name]).abs() for name in scores]).alias("delta")
+            "head", "arm", pl.max_horizontal([(pl.col(name) - second[name]).abs() for name in scores]).alias("delta")
         )
-        table = delta.group_by("head", maintain_order=True).agg(pl.col("delta").max())
-        by_head = {str(row["head"]): float(row["delta"]) for row in table.to_dicts()}
+        for column, found in (("head", by_head), ("arm", by_arm)):
+            table = delta.group_by(column, maintain_order=True).agg(pl.col("delta").max())
+            found.update({str(row[column]): float(row["delta"]) for row in table.to_dicts()})
     largest = max(by_head.values(), default=0.0)
     return {
         "comparable": bool(same),
         "equal_scores": bool(same and largest == 0.0),
         "largest": largest,
         "by_head": by_head,
+        "by_arm": by_arm,
     }
 
 

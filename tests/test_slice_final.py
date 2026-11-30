@@ -20,7 +20,14 @@ from eeg_compare.data.dataset import TUEVReader
 from eeg_compare.data.manifest import CorpusLayout, Manifest, build_manifest, load_manifest
 from eeg_compare.data.recordings import Recording
 from eeg_compare.slice.exposure import ExposureConfig, build_plans, write_plans
-from eeg_compare.slice.final import FINAL_ARMS, evaluate_final, loss_shares, measure_final, render_final, run_final
+from eeg_compare.slice.final import (
+    FINAL_ARMS,
+    evaluate_final,
+    measure_final,
+    render_final,
+    residual_shares,
+    run_final,
+)
 from eeg_compare.slice.report import load_run, read_run, render
 from eeg_compare.slice.runner import Settings
 from eeg_compare.slice.study import Study, load_study
@@ -124,14 +131,23 @@ def _numbers(six: list[dict[str, Any]], pairs: list[dict[str, Any]], budget: lis
     return {"margin": 0.033, "six_class": six, "recording": {"differences": pairs}, "budget": budget}
 
 
-def test_the_share_of_the_loss_decrease_tells_whether_a_fit_still_moved() -> None:
-    steps = np.arange(2000)
-    found = loss_shares((1.0 + np.exp(-steps / 100.0)).tolist())
-    assert found["share"] > 0.99 and found["loss_start"] > found["loss_half"] >= found["loss_end"]
-    assert 0.7 < loss_shares((2.0 - steps / 2000.0).tolist())["share"] < 0.8
-    # a trace that does not decrease has no share, in memory and in a stored report
-    assert loss_shares([1.0] * 100)["share"] is None and loss_shares([1.0, 2.0])["share"] is None
-    assert loss_shares([3.0, 1.0])["share"] == 1.0
+def test_the_share_of_the_residual_decrease_tells_whether_a_fit_still_moved() -> None:
+    flat_end = residual_shares([0.90, 0.80, 0.75, 0.72, 0.705, 0.70, 0.70, 0.70])
+    assert flat_end["share"] == pytest.approx(1.0) and flat_end["residual_first"] == 0.90
+    assert (flat_end["residual_three_quarters"], flat_end["residual_last"]) == (0.70, 0.70)
+    # a residual that still falls at the same rate has three quarters of its decrease at three quarters of the passes
+    falling = residual_shares([1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3])
+    assert falling["share"] == pytest.approx(0.5 / 0.7) and falling["residual_three_quarters"] == 0.5
+    fifteen = residual_shares([1.0 - 0.01 * number for number in range(15)])
+    assert fifteen["residual_three_quarters"] == pytest.approx(1.0 - 0.11) and fifteen["share"] == pytest.approx(
+        11 / 14
+    )
+    # too few passes, or a residual that does not decrease, give no share
+    assert residual_shares([0.9, 0.8, 0.7])["share"] is None and residual_shares([0.9])["share"] is None
+    assert (
+        residual_shares([0.7, 0.7, 0.7, 0.7])["share"] is None
+        and residual_shares([0.7, 0.6, 0.8, 0.9])["share"] is None
+    )
 
 
 def test_the_rules_of_the_last_step() -> None:
@@ -199,7 +215,9 @@ def test_the_last_step_runs_both_targets_and_a_second_call_continues(
     assert all({row["arm"] for row in rows} == {"S1-L2", "SF-L1"} and len(rows) == 2 for rows in report["fits"])
     gradient = report["gradient_fits"][0]
     assert len(gradient) == 1 and gradient[0]["arm"] == "SR-L5" and gradient[0]["steps"] >= 30
-    assert gradient[0]["epochs"] >= 1 and gradient[0]["loss_start"] > 0 and "share" in gradient[0]
+    assert gradient[0]["epochs"] == len(gradient[0]["residuals"]) >= 4 and 0.0 < gradient[0]["residual_first"] <= 1.5
+    assert "share" in gradient[0] and gradient[0]["effective_atoms"] > 0
+    assert set(report["gate_determinism"]["by_arm"].values()) == {0.0}
     predictions, pairs = pl.read_parquet(output / "predictions.parquet"), pl.read_parquet(output / "pairs.parquet")
     assert set(predictions["arm"].unique().to_list()) == {*FINAL_ARMS, "prior", "spectral-null"}
     assert set(pairs["arm"].unique().to_list()) == {*FINAL_ARMS, "spectral-null"}
