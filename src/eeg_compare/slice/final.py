@@ -56,12 +56,13 @@ SLICE_MARGIN = 0.033
 SCHEMA_VERSION = 1
 
 
-def loss_shares(losses: list[float]) -> dict[str, float]:
+def loss_shares(losses: list[float]) -> dict[str, float | None]:
     """The level of a loss trace at its start, half, three quarters and end, and the share of the decrease at three quarters.
 
     A level is the mean of 2% of the steps. The share is the decrease from the
     start to three quarters of the steps, over the decrease from the start to
-    the end. A share near 1 says that the last quarter changed little.
+    the end. A share near 1 says that the last quarter changed little. The share
+    is ``None`` when the trace is not lower at its end than at its start.
     """
     values = np.asarray(losses, dtype=np.float64)
     width = max(1, values.size // 50)
@@ -71,7 +72,7 @@ def loss_shares(losses: list[float]) -> dict[str, float]:
         return float(values[first : first + width].mean())
 
     start, half, late, end = level(0.0), level(0.5), level(0.75), float(values[-width:].mean())
-    share = (start - late) / (start - end) if start > end else float("nan")
+    share = (start - late) / (start - end) if start > end else None
     return {"loss_start": start, "loss_half": half, "loss_three_quarters": late, "loss_end": end, "share": share}
 
 
@@ -413,7 +414,7 @@ def evaluate_final(numbers: dict[str, Any]) -> dict[str, Any]:
             "learning_adds": adds,
             "outcome": outcome,
         }
-    shares = [share for share in numbers["budget"] if share == share]
+    shares = [share for share in numbers["budget"] if share is not None and share == share]
     return {
         "methods": methods,
         "overall": "advantage" if any(m["outcome"] == "beats_band_power" for m in methods.values()) else "no_advantage",
@@ -483,7 +484,7 @@ def render_final(numbers: dict[str, Any], outcomes: dict[str, Any]) -> str:
                 f"{row['seconds']:.0f}",
                 f"{row['loss_start']:.4f}",
                 f"{row['loss_end']:.4f}",
-                f"{row['share']:.3f}",
+                "none" if row["share"] is None else f"{row['share']:.3f}",
             ]
             for row in numbers["gradient_fits"]
         ],

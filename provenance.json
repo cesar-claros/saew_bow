@@ -491,7 +491,7 @@
         },
         {
           "path": "docs/Slice Protocol.md",
-          "sha256": "838319341cb7c8dcaea39a64cb118c2b4844b62b4f486156f817354a0e02f660"
+          "sha256": "3ff93c7af2e746f29b6970541895af7d9b064753974daeaa498e36822a720218"
         },
         {
           "path": "src/eeg_compare/slice/__init__.py",
@@ -591,18 +591,18 @@
         },
         {
           "path": "src/eeg_compare/slice/final.py",
-          "sha256": "023eb51c8b71e215fccff9605e8e99aa52585f7d911b7f409473e3f57967bdf8"
+          "sha256": "2cb2d14715b595b98c18e655ffed4b0fec47e9118f83e566f1900340d8700d87"
         },
         {
           "path": "tests/test_slice_final.py",
-          "sha256": "d246e1f85ca3411d909b0340e0e9fe42143ce8e2019deaa3d87dc3aa18246241"
+          "sha256": "6b7da0f5b1c5389a0f9acaf22fc6378968bb0becdfb0965dc1ee9f7ad53be6fd"
         }
       ],
       "static_validation": {
         "ruff": "passed (format and lint)",
         "python_syntax": "passed",
         "mypy": "Success: no issues found in 48 source files",
-        "runtime_tests": "HPC, commit ed6fc96: 236 passed. HPC, commit 4b19634: 261 passed. HPC, commit 36f1fd3: 263 passed. HPC, 2026-11-30: 275 passed (commit 2124306 or bc91085). The 4 tests of the last step have not run (279 expected)."
+        "runtime_tests": "HPC, commit ed6fc96: 236 passed. HPC, commit 4b19634: 261 passed. HPC, commit 36f1fd3: 263 passed. HPC, 2026-11-30: 275 passed (commit 2124306 or bc91085). HPC, commit d8c27c3: 278 of 279 passed; the failure was a defect of the rules function of the last step for a missing loss share, corrected after it and not yet run."
       },
       "modified_files": [
         {

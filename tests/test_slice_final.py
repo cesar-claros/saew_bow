@@ -129,7 +129,8 @@ def test_the_share_of_the_loss_decrease_tells_whether_a_fit_still_moved() -> Non
     found = loss_shares((1.0 + np.exp(-steps / 100.0)).tolist())
     assert found["share"] > 0.99 and found["loss_start"] > found["loss_half"] >= found["loss_end"]
     assert 0.7 < loss_shares((2.0 - steps / 2000.0).tolist())["share"] < 0.8
-    assert np.isnan(loss_shares([1.0] * 100)["share"])
+    # a trace that does not decrease has no share, in memory and in a stored report
+    assert loss_shares([1.0] * 100)["share"] is None and loss_shares([1.0, 2.0])["share"] is None
     assert loss_shares([3.0, 1.0])["share"] == 1.0
 
 
@@ -168,7 +169,8 @@ def test_the_rules_of_the_last_step() -> None:
         "learning_adds",
     ]
     assert found["overall"] == "no_advantage"
-    for budget in ([0.97, 0.90], [], [0.97, float("nan")]):
+    budgets: list[list[Any]] = [[0.97, 0.90], [], [0.97, float("nan")], [0.97, None], [None]]
+    for budget in budgets:
         assert not evaluate_final(_numbers(six, pairs, budget))["budget_enough"]
 
 

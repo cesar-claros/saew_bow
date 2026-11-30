@@ -900,7 +900,7 @@ Fixed before the run.
 
 ### 21.8 Build and commands
 
-Built on 2026-11-30; the static checks pass; 4 tests have not run.
+Built on 2026-11-30; the static checks pass. On the HPC at commit `d8c27c3`, 278 of 279 tests pass. The one failure was a defect of the rules function: a gradient fit whose loss trace did not decrease has no share, the stored report holds that as an empty value, and the function compared it with a number. The short fit of the test (30 steps) gave such a trace. The function now counts an empty share as a budget that is not shown to be enough, and two tests cover it. This correction has not run.
 
 | File | Content |
 |---|---|
