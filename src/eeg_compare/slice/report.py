@@ -60,7 +60,7 @@ PROTOCOL_TOKENS_WIDE = {
     "single": {"full": 110, "event": 22, "context": 44, "displaced": 110},
     "full": {"full": 5, "event": 1, "context": 2, "displaced": 5},
 }
-_FULL_ARMS = ("SF-",)
+_FULL_ARMS = ("SF-", "SR-")
 
 
 @dataclass(frozen=True)

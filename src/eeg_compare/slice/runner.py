@@ -109,6 +109,12 @@ class Settings:
         The other numbers of atoms that step 3 measures.
     wide_pool_len : int
         The pooling window of the tiling level of step 3.
+    n_projections : int
+        Spatial patterns ``D`` of an atom of the separable cell (the last step).
+    gradient_steps : int
+        Optimizer steps of the separable cell.
+    gradient_segments : int
+        Segments per optimizer step of the separable cell.
     n_jobs : int
         Processes of the random forest; ``-1`` uses all cores.
     device : str
@@ -128,6 +134,9 @@ class Settings:
     tol: float = 1e-4
     level_atoms: tuple[int, ...] = (16, 64)
     wide_pool_len: int = 250
+    n_projections: int = 2
+    gradient_steps: int = 24000
+    gradient_segments: int = 8
     n_jobs: int = -1
     device: str = "auto"
 
@@ -142,6 +151,9 @@ class Settings:
             "null_permutations",
             "max_passes",
             "wide_pool_len",
+            "n_projections",
+            "gradient_steps",
+            "gradient_segments",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -161,6 +173,7 @@ def smoke_settings(device: str = "auto") -> Settings:
         null_permutations=2,
         max_passes=5,
         level_atoms=(4, 16),
+        gradient_steps=200,
         device=device,
     )
 

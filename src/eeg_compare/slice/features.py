@@ -25,10 +25,19 @@ import torch
 from numpy.typing import NDArray
 
 from eeg_compare.cells.alternating import Score, encode_alternating
+from eeg_compare.cells.api import FittedCell
 from eeg_compare.cells.common import CellAtoms, extended_windows, same_padding
 from eeg_compare.device import resolve_device
 
-__all__ = ["BANDS", "band_features", "cell_tokens", "count_features", "frame_starts", "window_spectra"]
+__all__ = [
+    "BANDS",
+    "band_features",
+    "cell_tokens",
+    "count_features",
+    "frame_starts",
+    "model_tokens",
+    "window_spectra",
+]
 
 BANDS = ((1.0, 4.0), (4.0, 8.0), (8.0, 13.0), (13.0, 30.0))
 _FLOOR = 1e-20
@@ -172,6 +181,29 @@ def cell_tokens(
         blocks.append(tokens.cpu())
     if not blocks:
         return torch.zeros((0, rows.shape[-1] // pool_len, rows.shape[1] if single else 1), dtype=torch.long)
+    return torch.cat(blocks)
+
+
+@torch.no_grad()
+def model_tokens(rows: torch.Tensor, cell: FittedCell, device: str = "auto", chunk: int = 256) -> torch.Tensor:
+    """The tokens of contexts by the own rule of a cell: one token per pooling window.
+
+    This serves a cell that selects with its adapter, such as the separable
+    cell: the token is the atom with the largest amplitude over the spatial
+    patterns and the placements of the window.
+
+    Returns
+    -------
+    torch.Tensor
+        ``(n, M, 1)`` atom indices on the CPU, ``-1`` for the null token.
+    """
+    target = resolve_device(device)
+    blocks = [
+        cell.tokens(rows[first : first + chunk].to(target, torch.float32)).atom.unsqueeze(-1).cpu()
+        for first in range(0, rows.shape[0], chunk)
+    ]
+    if not blocks:
+        return torch.zeros((0, rows.shape[-1] // cell.geometry.pool_len, 1), dtype=torch.long)
     return torch.cat(blocks)
 
 

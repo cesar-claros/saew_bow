@@ -25,6 +25,13 @@ by class, into a new directory::
         --plans artifacts/tuev-exposure-001 --scales artifacts/tuev-scale-audit-001.json \
         --cache-dir cache/tuev --output artifacts/slice-detect-001
 
+The last step (``final``) takes the three methods, each with its start, through both targets. It is
+stored fold by fold, and the same command continues a run that stopped::
+
+    python scripts/run_slice.py final --root /path/to/corpus --manifest artifacts/tuev-manifest-clip50-001 \
+        --plans artifacts/tuev-exposure-001 --scales artifacts/tuev-scale-audit-001.json \
+        --cache-dir cache/tuev --output artifacts/slice-final-001
+
 ``--smoke`` checks the wiring of a step with small settings; its scores are not results.
 
 Read a stored run again (NumPy and Polars only)::
@@ -51,6 +58,7 @@ def _run(args: argparse.Namespace) -> None:
     from eeg_compare.data.provenance import file_hash
     from eeg_compare.slice.detect import run_detection
     from eeg_compare.slice.exposure import load_plans
+    from eeg_compare.slice.final import run_final
     from eeg_compare.slice.levels import run_levels
     from eeg_compare.slice.runner import Settings, run, smoke_settings
     from eeg_compare.slice.scaling import read_scales
@@ -61,7 +69,7 @@ def _run(args: argparse.Namespace) -> None:
     inside = [args.manifest, args.plans, *([args.wide_plans] if levels else [])]
     if any(args.output.resolve().is_relative_to(path.resolve()) for path in inside):
         raise ValueError("the run must lie outside the manifest and the plans")
-    if not levels and args.output.exists():
+    if args.command in ("run", "detect") and args.output.exists():
         raise ValueError(f"{args.output} exists; a run is never overwritten")
     manifest = load_manifest(args.manifest)
     preprocessing = manifest.config.preprocessing
@@ -95,6 +103,8 @@ def _run(args: argparse.Namespace) -> None:
         run_levels(study, manifest, scales, settings, args.output, inputs, _say)
     elif args.command == "detect":
         run_detection(study, settings, args.output, inputs)
+    elif args.command == "final":
+        run_final(study, manifest, scales, replace(settings, forest_seeds=(0,)), args.output, inputs, _say)
     else:
         run(study, manifest, scales, settings, args.output, inputs)
     _say(f"Wrote {args.output}")
@@ -106,9 +116,20 @@ def _read(root: Path, draws: int, seed: int, output: Path | None) -> None:
     from eeg_compare.data.provenance import write_json
     from eeg_compare.slice.decide import decide, render_decisions
     from eeg_compare.slice.detect import evaluate_detection, read_detection, render_detection
+    from eeg_compare.slice.final import SLICE_MARGIN, evaluate_final, measure_final, render_final
     from eeg_compare.slice.report import load_run, read_run, render
 
-    if orjson.loads((root / "report.json").read_bytes()).get("step") == "detect":
+    step = orjson.loads((root / "report.json").read_bytes()).get("step")
+    if step == "final":
+        data = load_run(root)
+        summary = read_run(root, draws, seed, data)
+        numbers = measure_final(root, data, SLICE_MARGIN, draws, seed)
+        results = evaluate_final(numbers)
+        if output is not None:
+            write_json(output, {**summary, "final": numbers, "outcomes": results})
+        sys.stdout.write(render(summary) + "\n" + render_final(numbers, results))
+        return
+    if step == "detect":
         found = read_detection(root, draws, seed)
         outcomes = evaluate_detection(found)
         if output is not None:
@@ -132,7 +153,8 @@ def main(argv: list[str] | None = None) -> int:
     runner = commands.add_parser("run", help="Run step 2 into a new directory, then print its report")
     levels = commands.add_parser("levels", help="Run or continue step 3, then print its report")
     detect = commands.add_parser("detect", help="Run the recording test into a new directory, then print its report")
-    for command in (runner, levels, detect):
+    final = commands.add_parser("final", help="Run or continue the last step, then print its report")
+    for command in (runner, levels, detect, final):
         command.add_argument("--root", type=Path, required=True, help="Folder that holds the official directories")
         command.add_argument("--manifest", type=Path, required=True, help="The manifest of the study")
         command.add_argument("--plans", type=Path, required=True, help="Its exposure plans (scripts/make_exposure.py)")
@@ -145,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     levels.add_argument("--wide-plans", type=Path, required=True, help="The plans with the larger quota (10 minutes)")
     reader = commands.add_parser("read", help="Print the report of a stored run")
     reader.add_argument("--run", type=Path, required=True, help="Directory of a run")
-    for command in (runner, levels, detect, reader):
+    for command in (runner, levels, detect, final, reader):
         command.add_argument("--draws", type=int, default=2000, help="Bootstrap draws of the report")
         command.add_argument("--seed", type=int, default=0, help="Seed of the bootstrap draws")
     reader.add_argument("--output", type=Path, default=None, help="New JSON file for the summary")

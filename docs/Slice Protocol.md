@@ -724,7 +724,7 @@ The folds are those of the slice, so no patient is in both parts of a fold, and 
 
 ### 19.8 Build and commands
 
-Built on 2026-11-28; the static checks pass; 5 tests have not run.
+Built on 2026-11-28 and run on 2026-11-30; the results are in section 20.
 
 | File | Content |
 |---|---|
@@ -741,6 +741,8 @@ Built on 2026-11-28; the static checks pass; 5 tests have not run.
 - **A caution for the negative control.** `bckg` reads 0.58, below the limit of 0.60, but its interval lies above 0.5. So marked background differs a little from unmarked stretches.
 - **Not results:** all values of the arms with a dictionary and of the forest.
 
+**Second smoke run of 2026-11-30** (root `artifacts/slice-detect-smoke-2`; 4.5 minutes). The suite passes on the HPC with 275 tests; I do not know at which commit. This run does not test the fix: its report has no difference by head, a field that the code of commit `bc91085` always writes, so it ran with the code before the fix. It fails the determinism gate again, by 4.4e-16. Its values for `spectral` with the logistic head equal those of the first smoke run. Its forest values differ from the first run in the second decimal (`eyem` 0.80 against 0.79, and one limit of the interval of `pled`), which is the effect of the last digit on ties.
+
 My estimate of the cost is 1.2 to 1.5 hours (36 fits, 18 k-means fits and about 4,500 small heads, with the repeat of fold 0); the smoke run takes some minutes.
 
 ```bash
@@ -753,6 +755,173 @@ PYTHONPATH="$PWD/src" python scripts/run_slice.py detect --smoke --root "$DATA_D
 
 ```bash
 nohup env PYTHONPATH="$PWD/src" python -u scripts/run_slice.py detect --root "$DATA_DIR/v2.0.1/edf" --manifest artifacts/tuev-manifest-clip50-001 --plans artifacts/tuev-exposure-001 --scales artifacts/tuev-scale-audit-001.json --cache-dir cache/tuev --output artifacts/slice-detect-001 >> artifacts/slice-detect-001.log 2>&1 &
+```
+
+## 20. Results of the recording test (run of 2026-11-30)
+
+Root `artifacts/slice-detect-001`, 1.8 hours. The report holds the difference by head, so the run used the code of commit `bc91085`. The test has 7,963 pairs of 274 patients. A value is the share of pairs in which the event has the higher score, as a mean over the patients that hold the class; chance is 0.5. Intervals come from 2,000 bootstrap draws over those patients. The rules are those of section 19.4, fixed before the run.
+
+### 20.1 Gates
+
+| Gate | Result |
+|---|---|
+| 1, tests | Passes: 275 tests. I do not know at which commit |
+| 2, null | Passes: 0.474 to 0.513 by class |
+| 3, determinism | Passes: the two computations of fold 0 are equal in every digit, for both heads |
+
+The third gate confirms the cause of the failure of the smoke runs: with a forest that predicts in one job, the scores repeat exactly.
+
+### 20.2 The rule
+
+`full` readout; the two arms that decide.
+
+| Class | Patients, pairs | `spectral`, logistic | `spectral`, forest | `S1-L2`, logistic | `S1-L2`, forest | Readable |
+|---|---|---|---|---|---|---|
+| `spsw` | 24, 105 | 0.74 (0.62 to 0.85) | 0.68 (0.55 to 0.80) | 0.44 (0.32 to 0.56) | 0.49 (0.38 to 0.60) | Yes, by `spectral` |
+| `gped` | 25, 1,986 | 0.63 (0.55 to 0.70) | 0.72 (0.65 to 0.78) | 0.59 (0.54 to 0.63) | 0.63 (0.58 to 0.69) | Yes, by `spectral` |
+| `pled` | 23, 1,635 | 0.49 (0.40 to 0.58) | 0.53 (0.45 to 0.61) | 0.52 (0.46 to 0.57) | 0.54 (0.49 to 0.59) | No |
+| `eyem` | 33, 372 | 0.78 (0.67 to 0.87) | 0.79 (0.68 to 0.88) | 0.70 (0.62 to 0.77) | 0.70 (0.61 to 0.79) | Yes, by both |
+| `artf` | 117, 1,171 | 0.61 (0.56 to 0.67) | 0.67 (0.62 to 0.73) | 0.55 (0.50 to 0.61) | 0.56 (0.50 to 0.61) | Yes, by `spectral` |
+| `bckg` | 180, 2,694 | 0.58 (0.55 to 0.62) | 0.56 (0.52 to 0.59) | 0.56 (0.53 to 0.59) | 0.55 (0.52 to 0.57) | No |
+
+**Outcome: `event_signal`.** `spsw` and `gped` are readable, by the spectral control. The label `region_confound` does not apply, because `bckg` is below 0.60.
+
+### 20.3 The predictions
+
+| | Prediction | My probability | Result |
+|---|---|---|---|
+| T1 | `eyem` is readable by `spectral` | 0.90 | Holds |
+| T2 | `gped` is readable | 0.50 | Holds |
+| T3 | `pled` is readable | 0.45 | Does not hold |
+| T4 | `spsw` is readable | 0.45 | Holds |
+| T5 | The outcome is `event_signal` | 0.70 | Holds |
+| T6 | `bckg` is readable | 0.40 | Does not hold |
+| T7 | For every readable epileptiform class, `S1-L2` minus `spectral` is below 0.03 with at least one head | 0.65 | Holds: `spsw` -0.300 and -0.189, `gped` -0.043 and -0.083 |
+
+### 20.4 What the test shows
+
+- **Marked events of `spsw` and `gped` can be told from far stretches of the same recording.** The six-class score could not show this, because the recording gave most of it.
+- **It is not one patient.** `gped` is above 0.5 in 22 of 25 patients with the logistic head and in 21 with the forest; `spsw` in 18 and 15 of 24. The values by pairs are near the values by patients (`gped` 0.65 and 0.69).
+- **`pled` is at chance.** A marked `pled` stretch does not differ from a far stretch of its recording, in any arm, on the `full` readout. With the control of the slice that read `pled` better than the event context, this says that `pled` is a property of the recording in this corpus.
+- **A dictionary does not beat band power.** `S1-L2` minus `spectral` is -0.300 (-0.422 to -0.166) and -0.189 for `spsw`, -0.043 and -0.083 (-0.145 to -0.018) for `gped`, -0.074 and -0.085 for `eyem`, -0.058 and -0.114 for `artf`. No class shows a gain.
+- **Learning adds nothing for the epileptiform classes.** `S1-L2` minus `S1-frozen-data` is -0.003 and -0.043 for `spsw`, -0.009 and +0.022 for `gped`, +0.047 and +0.025 for `pled`; every interval holds zero. For `eyem` it is +0.060 (+0.002 to +0.115) and +0.041.
+- **A random full-template dictionary reads neither `spsw` nor `gped`** (0.47 to 0.54).
+- **On the labeled second alone** (`event` readout), the spectral control reads `eyem` at 0.93. For `spsw` the bag of spectra is best (0.71 and 0.72; `spectral` 0.62 and 0.72). For `gped` the single-channel dictionaries, the frozen ones too, are near `spectral` with the logistic head (0.62 to 0.67 against 0.65) and below it with the forest (0.62 to 0.65 against 0.72).
+
+### 20.5 Limits of this result
+
+- **The negative control is not clean.** `bckg` reads 0.52 to 0.58 in all 42 combinations of arm, head and readout, and most of its intervals lie above 0.5. So about 0.05 of every value can come from the stretch and not from an event. `gped` with the logistic head is 0.045 above `bckg`, and `artf` 0.03; with the forest they are 0.16 and 0.11 above. `spsw` is 0.12 to 0.16 above.
+- **The resolution is coarse.** With 23 to 25 patients, a paired interval of two arms has a half-width of 0.06 to 0.13 for an epileptiform class. Only a difference of about 0.1 or more can be shown.
+- **The seeds of a dictionary spread for `spsw`** (0.50 to 0.71 on the `event` readout of `S1-L1`), which has 105 pairs.
+- **`pled` on the labeled second** reads 0.58 (0.55 to 0.62) for `S1-L2` on both heads. This is post hoc, and it is 0.03 above the negative control.
+- Ties are 0.2% of the pairs.
+- The limits of section 19.7 stay.
+
+### 20.6 What the result sets, and my recommendation
+
+By the rule of section 19.4, the recording test becomes the target of a reduced stage 4 for `spsw` and `gped`.
+
+For the method of [1], that comparison is in this run already: its dictionaries, learned or not, read these events no better than band power, and worse on the `full` readout. Two methods are not in it: the spatial extension of [2] and the separable encoder, as learned multichannel cells.
+
+My recommendation, which waits for the decision of the user:
+
+1. **Run one last step:** the learned multichannel cells of the two other methods, with their frozen starts, on the recording test for `spsw` and `gped` and on the six-class score. The rules are fixed before the run. The cells, the fits and the test exist, so the cost is small.
+2. **Then stop, whatever the step shows.** The dictionaries of this project have not beaten band power on this corpus in four tests. I give about 0.15 to a result in which one of the two cells beats `spectral` on both heads for one of the two classes.
+3. **Not recommended:** the full grid of nine cells, on either target.
+
+## 21. The last step: the three methods on both targets (decided by the user on 2026-11-30)
+
+The user chose one last step, and then a stop whatever it shows. Its design and rules are fixed here, before it runs.
+
+### 21.1 Question
+
+Does a method beat band power, and does its learning add to its random start? The slice and the recording test answered this for the method of [1]. This step adds the two other methods and puts all three in one run.
+
+### 21.2 Arms
+
+| Method | Cell | Its start (the null) | Tokens |
+|---|---|---|---|
+| [1], bag of waves | `S1-L2` | `S1-frozen-data` | One per channel and window, cosine |
+| [2], spatial extension | `SF-L1` | `SF-start` | One per window, cosine |
+| [4], separable encoder | `SR-L5` | `SR-start` | One per window, by the amplitude of the adapter |
+
+- The cells are those of the plan: `SF-L1` is the rule of [2], and `SR-L5` is the separable reference. They are adaptations in one frame, not the published recipes.
+- `S1-L2` and its start are those of the slice.
+- The two multichannel cells share one draw of 64 windows of the plan (32 atoms, 2 spatial patterns per atom, as in stage 2). `SF-start` is the first 32 windows. `SR-start` is the separable start that the retained patch initialization builds from all 64.
+- `spectral` is in the run as the bar. The arms have 3 seeds, 32 atoms, windows of 125 positions and the primary input.
+
+### 21.3 Targets and measures
+
+1. **The recording test** (section 19) for `spsw` and `gped`, which the test found readable. The rule reads the `full` readout; the `event` readout is reported.
+2. **The six-class score** of the slice on the `full` readout, with the margin of 0.033.
+
+Both heads are used, with one forest seed: in step 2 the seeds of the forest differed by 0.002.
+
+### 21.4 Rules
+
+| | Rule |
+|---|---|
+| Beats band power, six-class | The score of the cell is above that of `spectral` by more than 0.033, on both heads |
+| Beats band power, recording test | For `spsw` or for `gped`: the value of the cell is above that of `spectral`, with a paired interval above zero, on both heads |
+| Learning adds | The same two forms, against the start of the cell |
+| Outcome of a method | `beats_band_power` if it beats band power on a target; else `learning_adds` if its learning adds on a target; else `no_advantage` |
+| Overall | `advantage` if a method has the outcome `beats_band_power`; else `no_advantage` |
+| Ranking of two methods | Reported. It counts only on both heads: above the margin for the six-class score, and with an interval that excludes zero for the recording test |
+
+- **Many chances.** Each method has three chances to beat band power (two classes and the six-class score), so the step has nine. With no real effect, one false result has a probability of roughly 0.1 to 0.2. One positive result at the limit is read with caution, and it would need a confirmation that is not part of this step.
+- **The stop.** After this step no further variant runs, whatever the outcome.
+
+### 21.5 Budget of the gradient cell
+
+`SR-L5` takes 24,000 steps of Adam with a learning rate of 0.001 and 8 segments per step, which is about 15 passes over the plan intervals of a fold. Stage 2 used 12,000 steps of 2 segments; the larger budget is my choice, so that a negative result is not a result of a short fit. The report gives, for every fit, the share of the loss decrease that it had at three quarters of its steps. The budget counts as enough if this share is 0.95 or more for every fit. If it is not, the result of `SR-L5` carries the label "budget not shown to be enough". The label does not reopen the work.
+
+The alternating cells keep the budget of step 3 (at most 100 passes, tolerance 1e-4).
+
+### 21.6 Predictions
+
+Fixed before the run.
+
+| | Prediction | My probability |
+|---|---|---|
+| F1 | The overall outcome is `no_advantage` | 0.80 |
+| F2 | The learning of `SR-L5` adds to its start on a target | 0.40 |
+| F3 | The learning of `SF-L1` adds to its start on a target | 0.25 |
+| F4 | `SR-L5` reads `spsw` below `spectral` on the `full` readout, with an interval below zero on both heads | 0.60 |
+| F5 | The budget of the gradient fits is enough by the rule of 0.95 | 0.55 |
+| F6 | No pair of the three methods has a ranking on the six-class score | 0.70 |
+
+### 21.7 Gates
+
+1. **Tests.** The suite passes on the HPC (279 tests).
+2. **No leak.** As in the slice: folds by patient, and a reader that refuses the evaluation set.
+3. **Nulls.** The six-class null of step 2 and the null of the recording test, by their rules.
+4. **Counts.** The tokens of a context equal the numbers of section 7.
+5. **Determinism.** Fold 0 is computed twice: equal predicted classes in the six-class task, and equal scores in the recording test, with a report by arm and by head.
+
+### 21.8 Build and commands
+
+Built on 2026-11-30; the static checks pass; 4 tests have not run.
+
+| File | Content |
+|---|---|
+| `slice/final.py` | The arms of the step for one fold, both targets, a run that is stored fold by fold, the numbers of the step and its rules as a function of those numbers |
+| `slice/features.py` | Tokens of a cell that selects with its adapter |
+| `slice/detect.py` | The recording test accepts other arms and other contrasts |
+| `scripts/run_slice.py` | `final` runs or continues the step; `read` prints its report |
+| `tests/test_slice_final.py` | 4 tests |
+
+My estimate of the cost is 3 to 4.5 hours. It rests on a time of a gradient step that I do not know; the smoke run measures it. The run is stored fold by fold, and the same command continues it.
+
+```bash
+python -m pytest -q
+```
+
+```bash
+PYTHONPATH="$PWD/src" python scripts/run_slice.py final --smoke --root "$DATA_DIR/v2.0.1/edf" --manifest artifacts/tuev-manifest-clip50-001 --plans artifacts/tuev-exposure-001 --scales artifacts/tuev-scale-audit-001.json --cache-dir cache/tuev --output artifacts/slice-final-smoke
+```
+
+```bash
+nohup env PYTHONPATH="$PWD/src" python -u scripts/run_slice.py final --root "$DATA_DIR/v2.0.1/edf" --manifest artifacts/tuev-manifest-clip50-001 --plans artifacts/tuev-exposure-001 --scales artifacts/tuev-scale-audit-001.json --cache-dir cache/tuev --output artifacts/slice-final-001 >> artifacts/slice-final-001.log 2>&1 &
 ```
 
 ## References

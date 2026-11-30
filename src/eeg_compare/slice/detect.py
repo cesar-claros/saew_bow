@@ -18,7 +18,7 @@ and ``evaluate_detection`` need NumPy and Polars only.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,7 @@ __all__ = [
     "PAIR_ARMS",
     "PAIR_READOUTS",
     "READ_LIMIT",
+    "compare_pairs",
     "detection_frame",
     "evaluate_detection",
     "pair_values",
@@ -123,13 +124,20 @@ def _feature_sets(
 
 
 def detection_frame(
-    study: Any, prepared: Any, control_spectral: dict[str, Any], settings: Any, fold: int
+    study: Any,
+    prepared: Any,
+    control_spectral: dict[str, Any],
+    settings: Any,
+    fold: int,
+    sets: Iterable[Any] | None = None,
 ) -> pl.DataFrame:
     """The scores of both contexts of every validation event of a fold, for every arm, seed, head and readout.
 
     A head is fitted for one class at a time, on the events of that class of
     the training patients and on their controls. The null arm is the spectral
     control with the two labels of every training pair in a random order.
+    ``sets`` gives other feature sets than those of the seven arms of the slice,
+    as ``(arm, seed, {readout: (events, controls)})``.
 
     Returns
     -------
@@ -166,7 +174,8 @@ def detection_frame(
             )
         )
 
-    for arm, seed, features in _feature_sets(study, prepared, control_spectral, settings, fold):
+    given = _feature_sets(study, prepared, control_spectral, settings, fold) if sets is None else sets
+    for arm, seed, features in given:
         for readout, (events, controls) in features.items():
             for label in range(study.n_classes):
                 fit_rows, test_rows = train[targets[train] == label], validation[targets[validation] == label]
@@ -197,6 +206,26 @@ def detection_frame(
                         )
                         add(NULL_ARM, number, "logistic", readout, label, test_rows, found[:, 1])
     return pl.concat(frames)
+
+
+def compare_pairs(first: pl.DataFrame, second: pl.DataFrame) -> dict[str, Any]:
+    """The determinism gate on two computations of a fold: are all scores equal, and the largest difference by head."""
+    scores = ["score_event", "score_control"]
+    same = first.height == second.height and first.select(KEYS).equals(second.select(KEYS))
+    by_head: dict[str, float] = {}
+    if same:
+        delta = first.select(
+            "head", pl.max_horizontal([(pl.col(name) - second[name]).abs() for name in scores]).alias("delta")
+        )
+        table = delta.group_by("head", maintain_order=True).agg(pl.col("delta").max())
+        by_head = {str(row["head"]): float(row["delta"]) for row in table.to_dicts()}
+    largest = max(by_head.values(), default=0.0)
+    return {
+        "comparable": bool(same),
+        "equal_scores": bool(same and largest == 0.0),
+        "largest": largest,
+        "by_head": by_head,
+    }
 
 
 def run_detection(study: Any, settings: Any, output: Path, inputs: dict[str, Any]) -> dict[str, Any]:
@@ -241,16 +270,7 @@ def run_detection(study: Any, settings: Any, output: Path, inputs: dict[str, Any
         frames.append(detection_frame(study, prepared, control, settings, fold))
         seconds.append(time.perf_counter() - started)
     repeated = detection_frame(study, *ready(), settings, 0)
-    scores = ["score_event", "score_control"]
-    same = frames[0].select(KEYS).equals(repeated.select(KEYS))
-    by_head: dict[str, float] = {}
-    if same:
-        delta = frames[0].select(
-            "head", pl.max_horizontal([(pl.col(name) - repeated[name]).abs() for name in scores]).alias("delta")
-        )
-        table = delta.group_by("head", maintain_order=True).agg(pl.col("delta").max())
-        by_head = {str(row["head"]): float(row["delta"]) for row in table.to_dicts()}
-    largest = max(by_head.values(), default=0.0)
+    gate = compare_pairs(frames[0], repeated)
     device = resolve_device(settings.device)
     report = {
         "schema_version": 1,
@@ -260,12 +280,7 @@ def run_detection(study: Any, settings: Any, output: Path, inputs: dict[str, Any
         "labels": list(study.labels),
         "examples": study.events.height,
         "patients": study.events["cluster_id"].n_unique(),
-        "gate_determinism": {
-            "comparable": bool(same),
-            "equal_scores": bool(same and largest == 0.0),
-            "largest": largest,
-            "by_head": by_head,
-        },
+        "gate_determinism": gate,
         "seconds": seconds,
         "total_seconds": time.perf_counter() - began,
         "peak_gpu_bytes": int(torch.cuda.max_memory_allocated()) if device.type == "cuda" else 0,
@@ -295,8 +310,13 @@ def _patient_means(frame: pl.DataFrame) -> dict[str, float]:
     return dict(zip(table["cluster_id"].to_list(), table["value"].to_list(), strict=True))
 
 
-def read_detection(root: Path, n_draws: int = 2000, seed: int = 0) -> dict[str, Any]:
+def read_detection(
+    root: Path, n_draws: int = 2000, seed: int = 0, contrasts: Sequence[tuple[str, str]] | None = None
+) -> dict[str, Any]:
     """The measures of a stored recording test.
+
+    ``contrasts`` gives pairs of arms whose paired difference is taken on the
+    ``full`` and the ``event`` readout, in place of the fixed pairs of the test.
 
     Returns
     -------
@@ -357,13 +377,16 @@ def read_detection(root: Path, n_draws: int = 2000, seed: int = 0) -> dict[str, 
 
     differences = []
     for head in HEADS:
+        fixed = [
+            (("S1-L2", head, "full"), ("spectral", head, "full")),
+            (("S1-L2", head, "full"), ("S1-frozen-data", head, "full")),
+            (("spectral", head, "event"), ("spectral", head, "context")),
+            (("S1-L2", head, "event"), ("S1-L2", head, "context")),
+        ]
+        if contrasts is not None:
+            fixed = [((a, head, readout), (b, head, readout)) for a, b in contrasts for readout in ("full", "event")]
         for label in labels:
-            for first, second in (
-                (("S1-L2", head, "full"), ("spectral", head, "full")),
-                (("S1-L2", head, "full"), ("S1-frozen-data", head, "full")),
-                (("spectral", head, "event"), ("spectral", head, "context")),
-                (("S1-L2", head, "event"), ("S1-L2", head, "context")),
-            ):
+            for first, second in fixed:
                 found = difference(first, second, label)
                 if found is not None:
                     differences.append(found)
