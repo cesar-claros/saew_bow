@@ -1,0 +1,300 @@
+"""Exploratory analysis: its measures, its tables on a synthetic manifest and its figures; run on the HPC."""
+
+from __future__ import annotations
+
+import json
+import runpy
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import polars as pl
+import pytest
+from numpy.typing import NDArray
+
+from eeg_compare.data.config import PipelineConfig, PreprocessingConfig, SplitConfig
+from eeg_compare.data.manifest import CorpusLayout, build_manifest
+from eeg_compare.data.recordings import Recording, normalize_signal
+from eeg_compare.eda import measures
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "explore_tuev.py"
+SFREQ = 250.0
+
+
+@pytest.fixture
+def script() -> SimpleNamespace:
+    return SimpleNamespace(**runpy.run_path(str(SCRIPT)))
+
+
+def test_the_scale_is_that_of_the_pipeline() -> None:
+    rng = np.random.default_rng(0)
+    data = rng.standard_normal((4, 1001)) * np.array([[1.0], [2.0], [5.0], [3.0]]) + np.arange(4)[:, None]
+    data[3] = 0.25
+    center, scale = measures.robust_scale(data)
+    assert center.shape == scale.shape == (4,) and scale[3] == 1e-12 and 0.8 < scale[0] < 1.2 and 4.0 < scale[2] < 6.0
+    config = PreprocessingConfig(
+        input_mode="bipolar", highpass_hz=None, notch_hz=(), normalization="mad", normalization_scope="recording"
+    )
+    assert np.allclose(normalize_signal(data.copy(), config), (data - center[:, None]) / scale[:, None])
+    with pytest.raises(ValueError, match="nonempty"):
+        measures.robust_scale(np.zeros((3, 0)))
+
+
+def test_the_spectrum_finds_a_rhythm_the_line_and_a_loud_stretch() -> None:
+    rng = np.random.default_rng(1)
+    time = np.arange(int(120 * SFREQ)) / SFREQ
+    noise = rng.standard_normal((4, time.size))
+    data = noise.copy()
+    data[1] += 3.0 * np.sin(2 * np.pi * 10.0 * time)
+    data[2] += 3.0 * np.sin(2 * np.pi * 60.0 * time)
+    data[3, : int(6 * SFREQ)] *= 20.0
+    freqs, mean, median = measures.welch_spectra(data, SFREQ)
+    assert freqs[1] - freqs[0] == pytest.approx(0.5) and mean.shape == median.shape == (4, freqs.size)
+    assert freqs[int(np.argmax(median[1]))] == pytest.approx(10.0)
+    found = measures.spectral_measures(freqs, mean, median)
+    assert found["line_share"][2] > 0.5 > 0.2 > found["line_share"][0]
+    assert found["rel_alpha"][1] > 0.8 and abs(found["slope"][0]) < 0.3, "white noise has a flat spectrum"
+    assert found["burst_ratio"][3] > 3.0 and found["burst_ratio"][0] == pytest.approx(1.0, abs=0.15)
+    relative = sum(found[f"rel_{name}"] for name in measures.BANDS)
+    assert np.allclose(relative, 1.0), "the bands tile 1 to 45 Hz"
+    quiet = measures.spectral_measures(freqs, np.zeros_like(mean), np.zeros_like(median))
+    assert np.isnan(quiet["line_share"]).all() and np.isnan(quiet["slope"]).all()
+    assert measures.band_power(freqs, np.ones(freqs.size), 1.0, 4.0) == pytest.approx(3.0)
+    with pytest.raises(ValueError, match="one piece"):
+        measures.welch_spectra(data[:, :100], SFREQ)
+
+
+def test_flat_time_and_amplitude_tails() -> None:
+    rng = np.random.default_rng(2)
+    data = rng.standard_normal((3, int(20 * SFREQ)))
+    data[1, : int(10 * SFREQ)] = 0.5
+    assert measures.flat_share(data, SFREQ).tolist() == [0.0, 0.5, 0.0]
+    scaled = rng.standard_normal((2, 10_000))
+    scaled[1, :100] = 60.0
+    found = measures.amplitude_measures(scaled, clip=50.0)
+    assert found["share_large"].tolist() == [0.0, 0.01] and found["share_at_clip"].tolist() == [0.0, 0.01]
+    assert found["max_abs"][1] == 60.0 and found["kurtosis"][0] == pytest.approx(3.0, abs=0.3)
+    assert found["kurtosis"][1] > 50.0
+
+
+def test_segments_and_their_marks() -> None:
+    data = np.ones((2, int(25 * SFREQ)))
+    data[1, int(10 * SFREQ) : int(20 * SFREQ)] = -3.0
+    rms, peak = measures.segment_measures(data, SFREQ)
+    assert rms.shape == peak.shape == (2, 2), "the last 5 s are shorter than one segment"
+    assert rms[:, 0].tolist() == [1.0, 1.0] and rms[1].tolist() == [1.0, 3.0] and peak[1, 1] == 3.0
+    marks = measures.segment_marks(2, [(3.0, 4.0, 0), (9.5, 10.5, 2), (40.0, 41.0, 1)], 3)
+    assert marks.tolist() == [[True, False, True], [False, False, True]]
+    empty = measures.segment_measures(data[:, :100], SFREQ)
+    assert empty[0].shape == (0, 2)
+
+
+def _bump(samples: int, at: int, sigma: float) -> NDArray[np.float64]:
+    return np.exp(-0.5 * ((np.arange(samples) - at) / sigma) ** 2)
+
+
+def test_the_measures_of_a_planted_event() -> None:
+    window = np.outer([0.0, 0.0, 10.0, 6.0, 0.0, -3.0], _bump(250, 60, 5.0))
+    found = measures.event_measures(window, [2, 3], SFREQ)
+    assert found["peak"] == pytest.approx(10.0) and found["peak_sign"] == 1.0 and found["peak_channel"] == 2.0
+    assert found["peak_seconds"] == pytest.approx(60 / SFREQ)
+    assert 0.040 <= found["half_width_seconds"] <= 0.052, "the full width at half height of sigma = 5 samples"
+    assert found["extent"] == 2.0, "the channel at 30% of the peak does not count"
+    assert found["rank1_share"] == pytest.approx(1.0) and found["range"] == pytest.approx(10.0)
+    assert found["energy_second"] > found["energy_marked"] > 0
+    turned = measures.event_measures(-window, [3], SFREQ)
+    assert turned["peak"] == pytest.approx(6.0) and turned["peak_sign"] == -1.0 and turned["extent"] == 3.0
+    mixed = window + np.outer([0.0, 5.0, 0.0, 0.0, 0.0, 0.0], _bump(250, 180, 9.0))
+    assert measures.event_measures(mixed, [2, 3], SFREQ)["rank1_share"] < 0.95
+    still = measures.event_measures(np.zeros((6, 250)), [2], SFREQ)
+    assert still["peak"] == 0.0 and still["extent"] == 0.0 and np.isnan(still["rank1_share"])
+    for marked in ([], [6]):
+        with pytest.raises(ValueError, match="marked channels"):
+            measures.event_measures(window, marked, SFREQ)
+
+
+def test_the_gallery_draw_is_fixed_and_balanced_over_clusters() -> None:
+    events = [(f"a{i}", "gped", "0") for i in range(10)] + [("b0", "gped", "1"), ("b1", "gped", "1")]
+    events += [("c0", "gped", "2"), ("s0", "spsw", "0"), ("s1", "spsw", "3")]
+    chosen = measures.sample_events(events, {"gped": 5, "spsw": 10}, seed=0)
+    assert chosen == measures.sample_events(list(reversed(events)), {"gped": 5, "spsw": 10}, seed=0)
+    gped = chosen[:5]
+    assert (
+        sum(name.startswith("a") for name in gped) == 2
+        and {"c0"} < set(gped)
+        and chosen[5:]
+        in (
+            ["s0", "s1"],
+            ["s1", "s0"],
+        )
+    )
+    assert sum(name.startswith("b") for name in gped) == 2, "one event of every cluster before a second one"
+    assert measures.sample_events(events, {"spsw": 1}, seed=0) in (["s0"], ["s1"])
+    assert measures.sample_events(events, {}, seed=0) == []
+
+
+def test_event_rows_read_the_event_and_its_control(script: SimpleNamespace) -> None:
+    model = 0.1 * np.random.default_rng(3).standard_normal((4, 3000))
+    model[1, 800] = 50.0
+    examples = [
+        {
+            "example_id": "event",
+            "source_example_id": "event",
+            "kind": "event",
+            "label": "spsw",
+            "recording_id": "r",
+            "annotation_start_seconds": 3.0,
+            "annotation_stop_seconds": 4.0,
+            "start_sample": 250,
+            "n_samples": 1250,
+            "onset_offset_samples": 500.0,
+        }
+    ]
+    examples.append({**examples[0], "example_id": "control", "kind": "displaced", "start_sample": 1500})
+    examples.append({**examples[0], "example_id": "outside", "start_sample": 2500})
+    examples.append({**examples[0], "example_id": "no channel", "source_example_id": "no channel"})
+    rows = script.event_rows(model, examples, {"event": [1], "outside": [1]}, SFREQ, clip=50.0)
+    assert [row["example_id"] for row in rows] == ["event", "control"], "an interval outside the recording has no row"
+    event, control = rows
+    assert event["peak"] == 50.0 and event["peak_seconds"] == pytest.approx(0.2) and event["onset_seconds"] == 3.0
+    assert event["clip_share"] == pytest.approx(1 / 250) and event["context_samples"] == 1250
+    assert event["energy_context"] > event["energy_marked"] > 2000.0
+    assert control["source_example_id"] == "event" and control["kind"] == "displaced" and control["n_marked"] == 1
+    assert control["peak"] < 1.0 and control["onset_seconds"] == 8.0 and control["clip_share"] == 0.0
+
+
+def test_the_helpers_of_the_figures(script: SimpleNamespace) -> None:
+    z = script.robust_z(np.array([0.0, 0.0, 0.0, 0.0, 10.0, np.nan]))
+    assert z[4] == pytest.approx(2.5) and np.isnan(z[5]), "with a zero deviation the standard deviation is the unit"
+    assert script.robust_z(np.ones(4)).tolist() == [0.0] * 4
+
+    freqs = np.arange(0.0, 125.5, 0.5)
+    base = np.tile(1.0 / np.clip(freqs, 0.5, None) ** 2, (3, 2, 1))
+    base[1] *= 100.0
+    base[2, :, (freqs >= 8) & (freqs < 13)] *= 30.0
+    found = script.spectrum_summary(freqs, base)
+    assert found["level"][1] - found["level"][0] == pytest.approx(20.0) and found["shape_distance"][1] < 1e-9
+    assert found["shape_distance"][2] > 1.0 > found["shape_distance"][0]
+
+    rows = []
+    for index in range(40):
+        row = {"recording_id": f"r{index // 4}", "cluster": index // 8, "channel": f"c{index % 4}"}
+        row.update(
+            {name: (0.0 if name == "flat_share" else 1.0 + 0.01 * (index % 5)) for name in script.QUALITY_COLUMNS}
+        )
+        rows.append(row)
+    rows[7]["raw_scale"] *= 1000.0
+    rows[9]["flat_share"] = 0.5
+    rows[11]["line_share"] = 1e-9
+    rows[13]["slope"] = -50.0
+    flagged = script.channel_outliers(pl.DataFrame(rows))
+    assert sorted((row["measure"], row["recording_id"], row["channel"]) for row in flagged) == [
+        ("flat_share", "r2", "c1"),
+        ("raw_scale", "r1", "c3"),
+        ("slope", "r3", "c1"),
+    ], "a low line share is not unusual"
+
+    model = np.zeros((3, 500))
+    model[2, 260] = -7.0
+    trace, around = script.peak_aligned(model, [1, 2], 200, 250, 20)
+    assert trace[260] == 7.0 and around is not None and around.size == 41 and around[20] == 7.0
+    assert script.peak_aligned(model, [2], 200, 250, 300)[1] is None
+    assert script.quantile_summary(np.array([np.nan])) == {"n": 0}
+
+
+def _signal(root: Path, recording: Recording, config: PreprocessingConfig) -> NDArray[np.float32]:
+    """A 10 Hz wave with a channel profile and weak noise; channel 0 is 5 times larger inside the six marked seconds."""
+    assert config.normalization == "none" and config.clip is None, "the analysis must read the signal without the scale"
+    time = np.arange(recording.n_samples) / recording.sfreq
+    noise = 0.05 * np.random.default_rng(len(recording.edf_path)).standard_normal((len(config.channels), time.size))
+    data = np.stack([(1 + 0.1 * channel) * np.sin(2 * np.pi * 10 * time) for channel in range(len(config.channels))])
+    data = data + noise
+    for second in (3, 5, 7, 9, 11, 13):
+        data[0, round(second * recording.sfreq) : round((second + 1) * recording.sfreq)] *= 5.0
+    return (1e-5 * data).astype(np.float32)
+
+
+def test_collect_and_render_on_a_synthetic_manifest(
+    script: SimpleNamespace,
+    corpus_files: tuple[Path, Path],
+    mini_corpus: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, identities = corpus_files
+    config = PipelineConfig(
+        preprocessing=PreprocessingConfig(
+            input_mode="bipolar",
+            highpass_hz=None,
+            notch_hz=(),
+            lowpass_hz=30.0,
+            normalization="mad",
+            normalization_scope="recording",
+            clip=50.0,
+        ),
+        splits=SplitConfig(n_folds=3),
+    )
+    build_manifest(CorpusLayout(root, "synthetic"), identities, config, tmp_path / "scaled")
+    monkeypatch.setattr("eeg_compare.data.recordings.read_recording", _signal)
+    common = ["collect", "--root", str(root), "--manifest", str(tmp_path / "scaled")]
+    output = tmp_path / "exploration"
+    assert script.main([*common, "--output", str(output)]) == 0
+
+    text = (output / "metadata.json").read_text()
+    metadata = json.loads(text)
+    assert metadata["recordings_read"] == 3 and metadata["recordings_available"] == 3, "the evaluation set is closed"
+    assert metadata["events"] == 18 and metadata["controls"] == 0 and metadata["gallery_events"] == 18
+    assert metadata["segments"] == 6 and metadata["band_hz"] == [None, 30.0] and "patient" not in text
+    recordings = pl.read_parquet(output / "recordings.parquet")
+    assert recordings.height == 3 * 22 and "patient_id" not in recordings.columns
+    assert recordings["rows_spsw"].unique().to_list() == [1] and recordings["flat_share"].max() == 0.0
+    assert set(script.QUALITY_COLUMNS) < set(recordings.columns)
+    assert recordings.filter(pl.col("channel_index") == 1)["rel_alpha"].min() > 0.9
+    events = pl.read_parquet(output / "events.parquet")
+    assert events.height == 18 and events["kind"].unique().to_list() == ["event"]
+    assert events["peak_channel"].unique().to_list() == [0.0] and events["n_marked"].unique().to_list() == [1]
+    assert events["peak"].min() > 3.0, "the marked seconds of channel 0 are 5 times larger"
+    assert sorted(events["label"].unique().to_list()) == sorted(script.LABELS)
+    spectra = np.load(output / "spectra.npz")
+    assert spectra["mean"].shape == spectra["median"].shape == (3, 22, 251) and spectra["recording_ids"].shape == (3,)
+    assert spectra["freqs"][int(np.argmax(spectra["median"][0, 1]))] == pytest.approx(10.0)
+    segments = np.load(output / "segments.npz")
+    assert segments["rms"].shape == (6, 22) and segments["marks"].shape == (6, 6)
+    assert segments["marks"][0].tolist() == [True, True, True, True, False, False]
+    assert segments["marks"][1].tolist() == [False, False, False, False, True, True]
+    gallery, table = np.load(output / "gallery.npz"), pl.read_parquet(output / "gallery.parquet")
+    assert gallery["wide"].shape == gallery["band"].shape == (18, 22, 2000) and gallery["scale"].shape == (18, 22)
+    assert table.height == 18 and table["channels"].to_list() == [[0]] * 18
+
+    assert script.main([*common, "--output", str(output)]) == 2, "an existing directory is not replaced"
+    assert script.main([*common, "--output", str(tmp_path / "scaled" / "inside")]) == 2
+    limited = tmp_path / "limited"
+    assert script.main([*common, "--output", str(limited), "--limit", "2", "--events-per-class", "1"]) == 0
+    assert json.loads((limited / "metadata.json").read_text())["recordings_read"] == 2
+    assert pl.read_parquet(limited / "gallery.parquet").height == 5 + 2, "one event of five classes, and all spikes"
+    plain = ["collect", "--root", str(mini_corpus[0]), "--manifest", str(mini_corpus[1])]
+    assert script.main([*plain, "--output", str(tmp_path / "plain")]) == 2, "a manifest without the recording scale"
+
+    pytest.importorskip("matplotlib")
+    figures = tmp_path / "figures"
+    assert script.main(["render", "--input", str(output), "--output", str(figures)]) == 0
+    expected = [
+        "psd_traces.png",
+        "psd_by_content.png",
+        "psd_outliers.csv",
+        "channel_measures.png",
+        "channel_profile.png",
+        "channel_outliers.csv",
+        "segments_by_class.png",
+        "event_measures.png",
+        "event_alignment.png",
+        "summary.json",
+        *[f"events_{label}_{view}_1.png" for label in script.LABELS for view in ("wide", "model")],
+    ]
+    assert all((figures / name).is_file() for name in expected)
+    summary = json.loads((figures / "summary.json").read_text())
+    assert summary["recordings"] == 3 and summary["gallery"]["spsw"] == 3
+    assert summary["events"]["spsw"]["peak:event"]["n"] == 3 and summary["events"]["spsw"]["peak:displaced"]["n"] == 0
+    assert summary["alignment"]["spsw"]["events"] == 3 and summary["alignment"]["spsw"]["clusters"] == 3
+    assert pl.read_csv(figures / "psd_outliers.csv").height == 3
+    assert script.main(["render", "--input", str(output), "--output", str(figures)]) == 2

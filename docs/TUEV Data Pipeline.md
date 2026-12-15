@@ -223,6 +223,63 @@ The audit read all 339 training recordings of 274 patients, in the primary band,
 
 What the outcome means for stage 3: the two inputs differ by a patient-specific pattern of about 28% per channel, and the marked events are not the cause. Which input is better is not decided by this audit; the slice measures it on the arms that depend on the scale.
 
+## Exploratory Analysis
+
+`scripts/explore_tuev.py` describes the training recordings and events before any change of a model (built 2026-12-15, not yet run). It fits nothing and decides nothing. The evaluation set stays closed. The measures are in `src/eeg_compare/eda/measures.py` (NumPy and SciPy only).
+
+**Two commands.** `collect` reads the signal on the HPC and writes tables and arrays to a new directory. `render` draws the figures from that directory. It needs matplotlib and no signal, so it also runs on a copied directory.
+
+`collect` reads every training recording through the audited reader, in three versions:
+
+| Version | Used for | Files |
+|---|---|---|
+| Raw (no filter, no scale) | Mean and median Welch spectrum of every channel (pieces of 2 s); quality measures of every channel | `spectra.npz`, `recordings.parquet` |
+| Band of the manifest, robust units, clip | Energy of every channel in segments of 10 s; measures of every kept event and of its displaced control | `segments.npz`, `events.parquet` |
+| 1 to 70 Hz with the 60 Hz notch (recordings of the gallery only) | 8 s around a fixed draw of events, beside the same samples in the band of the manifest | `gallery.npz`, `gallery.parquet` |
+
+- **Quality measures of a channel:** scale, share of flat seconds, share of the power in 58 to 62 Hz, below 1 Hz and in 30 to 100 Hz, ratio of the mean to the median spectrum (short loud stretches), slope of the spectrum in 2 to 30 Hz, share of samples beyond 20 units and at the clip, kurtosis.
+- **Measures of an event** (study input, marked second): peak on the marked channels with its time, sign and width at half height; channels at half of the peak or more; share of the energy that one spatial pattern times one waveform explains; energy on the marked channels against the energy of the 5 s context. The displaced control of the event gives the same measures on the same channels, away from every mark.
+- **Gallery draw:** 48 events per class and all spike events (up to 150). The clusters of a class take turns in a fixed pseudo-random order, so one patient does not fill a gallery and the choice does not depend on how an event looks.
+
+`render` writes:
+
+| File | Content |
+|---|---|
+| `psd_traces.png`, `psd_outliers.csv` | The spectrum of every recording (absolute, and with its level removed), the 10 most unusual shapes in color, and all recordings in order of the distance of their shape from the median |
+| `psd_by_content.png` | The shape of the spectrum by the epileptiform classes that a recording holds |
+| `channel_measures.png`, `channel_outliers.csv` | The distribution of every quality measure, and the channels at more than 5 robust deviations (every flat channel is listed) |
+| `channel_profile.png` | Relative scale and high-frequency share by channel |
+| `segments_by_class.png` | Energy of the 10 s segments by the class of the marks inside, with the 99th percentile of the unmarked segments |
+| `segments_loudest.png` | Channel by time images of the six recordings with the most loud segments |
+| `event_measures.png` | Every event measure by class, events against displaced controls |
+| `events_<class>_wide_<page>.png`, `events_<class>_model_<page>.png` | Galleries: 12 events on a page, all channels, marked channels in color; as a reader sees them (1 to 70 Hz) and as a model sees them (study input) |
+| `event_alignment.png` | Epileptiform events aligned at the mark and at their peak, and the mean of each cluster |
+| `summary.json` | The quantiles behind the figures |
+
+**How to read the lists.** A recording or a channel in a list is unusual in one measure. The list points at a trace that a person must look at. It is not a removal rule. In EEG the events are outliers themselves: `segments_by_class.png` shows the share of marked segments that a rule on energy would remove. A removal rule must name a technical defect (a flat channel, a clipped channel, mains interference), use no class label, and be fixed before any score is read again.
+
+**Limits.** The measures of an event use its marked second and its marked channels, so they describe what the annotators marked. Class and patient are confounded in this corpus (the comparison plan, section "Audit of the manifests"), so a difference between the classes in a recording-level view can be a difference between patients. The reads of this analysis choose nothing by a rule; any choice that follows from them is post hoc.
+
+```bash
+PYTHONPATH="$PWD/src" python -m pytest -q tests/test_explore_tuev.py
+
+# a check of the wiring on 8 recordings, some minutes
+PYTHONPATH="$PWD/src" python scripts/explore_tuev.py collect \
+  --root "$DATA_DIR/v2.0.1/edf" --manifest artifacts/tuev-manifest-clip50-001 \
+  --output artifacts/tuev-exploration-smoke --limit 8
+PYTHONPATH="$PWD/src" python scripts/explore_tuev.py render \
+  --input artifacts/tuev-exploration-smoke --output artifacts/tuev-exploration-smoke-figures
+
+# all 339 training recordings (three reads of each; my estimate is 20 to 40 minutes, about 150 MB written)
+PYTHONPATH="$PWD/src" nohup python scripts/explore_tuev.py collect \
+  --root "$DATA_DIR/v2.0.1/edf" --manifest artifacts/tuev-manifest-clip50-001 \
+  --output artifacts/tuev-exploration-001 > exploration.log 2>&1 &
+PYTHONPATH="$PWD/src" python scripts/explore_tuev.py render \
+  --input artifacts/tuev-exploration-001 --output artifacts/tuev-exploration-001-figures
+```
+
+The tables hold the number of a cluster and the hash of a recording, and no patient identifier. The cluster numbers equal those of the scale audit.
+
 ## Validation Status and Acceptance
 
 Local checks cover Python syntax, Ruff, mypy on the package, import isolation, TOML parsing, and static review. Mypy uses the configured missing-import handling, so it does not check the calls into Torch, MNE or Polars; repeat it with the installed HPC dependencies. The suite of 133 tests passed on the HPC on 2026-11-24 (`python -m pytest -q`, 133 passed in 9.77 s; Python 3.12.15, MNE 1.13.2, NumPy 2.3.5, SciPy 1.17.1, Polars 1.44.2). The tests cover annotation policies, channel mapping, resampling timing, split leakage, manifest integrity, dataset collation, normalization masks, cache integrity, cluster kinds, stratified folds, row weights, the conflict rules and report, displaced controls, identical EDF files, the runtime scopes, the two audit scripts and the comparison adapters.
