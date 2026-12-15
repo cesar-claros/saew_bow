@@ -277,7 +277,13 @@ def _order(seed: int, key: str) -> str:
     return hashlib.sha256(f"{seed}:{key}".encode()).hexdigest()
 
 
-def sample_events(events: Sequence[tuple[str, str, str]], quota: Mapping[str, int], seed: int = 0) -> list[str]:
+def sample_events(
+    events: Sequence[tuple[str, str, str]],
+    quota: Mapping[str, int],
+    seed: int = 0,
+    place: Mapping[str, tuple[str, float]] | None = None,
+    min_gap: float = 0.0,
+) -> list[str]:
     """A fixed draw of events for a gallery, balanced over the clusters of every class.
 
     ``events`` holds ``(event ID, class, cluster)``. For a class, the clusters take
@@ -285,6 +291,13 @@ def sample_events(events: Sequence[tuple[str, str, str]], quota: Mapping[str, in
     one, until the quota of the class is full or the class has no event left. So a
     cluster with many events does not fill the gallery, and the choice does not
     depend on how an event looks.
+
+    Events come in runs: several marks of one class within a few seconds. With
+    ``place`` (the recording and the time in seconds of every event) and a positive
+    ``min_gap``, the draw has two passes. The first pass takes only events that are
+    at least ``min_gap`` seconds from every event of their class and recording that
+    it took before, so the first events of the draw show different stretches of
+    signal. The second pass fills the rest of the quota without that rule.
 
     Returns
     -------
@@ -300,11 +313,24 @@ def sample_events(events: Sequence[tuple[str, str, str]], quota: Mapping[str, in
         clusters = sorted(grouped[label], key=lambda cluster: _order(seed, f"{label}:{cluster}"))
         queues = [sorted(grouped[label][cluster], key=lambda event_id: _order(seed, event_id)) for cluster in clusters]
         picked: list[str] = []
-        depth = 0
-        while len(picked) < limit and any(depth < len(queue) for queue in queues):
+        if place is not None and min_gap > 0:
+            taken: dict[str, list[float]] = {}
+            found = True
+            while len(picked) < limit and found:
+                found = False
+                for queue in queues:
+                    if len(picked) >= limit:
+                        break
+                    for index, event_id in enumerate(queue):
+                        recording, at = place[event_id]
+                        if all(abs(at - other) >= min_gap for other in taken.get(recording, ())):
+                            picked.append(queue.pop(index))
+                            taken.setdefault(recording, []).append(at)
+                            found = True
+                            break
+        while len(picked) < limit and any(queues):
             for queue in queues:
-                if depth < len(queue) and len(picked) < limit:
-                    picked.append(queue[depth])
-            depth += 1
+                if queue and len(picked) < limit:
+                    picked.append(queue.pop(0))
         chosen.extend(picked)
     return chosen

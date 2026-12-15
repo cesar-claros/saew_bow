@@ -48,6 +48,7 @@ WIDE_HZ = (1.0, 70.0)
 WIDE_NOTCH_HZ = (60.0,)
 GALLERY_BEFORE_SECONDS = 3.0
 GALLERY_AFTER_SECONDS = 5.0
+MODEL_ROW_UNITS = 6.0  # row spacing of a gallery in the study input, the same on every page
 EVENTS_PER_CLASS = 48
 SPIKE_EVENTS = 150
 EVENT_COLUMNS = (
@@ -111,6 +112,13 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
+
+
+def snippet(data: NDArray[np.float64], onset: int, before: int, after: int) -> NDArray[np.float32] | None:
+    """The samples ``onset - before`` to ``onset + after`` of ``(C, S)`` data, or ``None`` when they leave the data."""
+    if onset - before < 0 or onset + after > data.shape[1]:
+        return None
+    return np.asarray(data[:, onset - before : onset + after], dtype=np.float32)
 
 
 def event_rows(
@@ -253,18 +261,23 @@ def collect(
 
     before, after = int(round(GALLERY_BEFORE_SECONDS * sfreq)), int(round(GALLERY_AFTER_SECONDS * sfreq))
     candidates = []
+    place: dict[str, tuple[str, float]] = {}
     for example in examples.filter(pl.col("kind") == "event").iter_rows(named=True):
         onset = int(example["start_sample"]) + int(round(float(example["onset_offset_samples"])))
         if onset - before >= 0 and onset + after <= lengths[example["recording_id"]]:
             candidates.append((example["example_id"], example["label"], str(clusters[example["cluster_id"]])))
+            place[example["example_id"]] = (example["recording_id"], onset / sfreq)
     quota = {label: (spike_events if label == "spsw" else events_per_class) for label in labels}
-    in_gallery = set(measures.sample_events(candidates, quota, seed))
+    min_gap = GALLERY_BEFORE_SECONDS + GALLERY_AFTER_SECONDS
+    drawn = measures.sample_events(candidates, quota, seed, place, min_gap)
+    draw_rank = {event_id: rank for rank, event_id in enumerate(drawn)}
 
     recording_rows: list[dict[str, Any]] = []
     event_table: list[dict[str, Any]] = []
     gallery_rows: list[dict[str, Any]] = []
     gallery_wide: list[NDArray[np.float32]] = []
     gallery_band: list[NDArray[np.float32]] = []
+    gallery_control: list[NDArray[np.float32]] = []
     gallery_center: list[NDArray[np.float64]] = []
     gallery_scale: list[NDArray[np.float64]] = []
     spectra_mean: list[NDArray[np.float32]] = []
@@ -327,13 +340,22 @@ def collect(
             row_out["cluster"], row_out["fold"] = cluster, fold
             event_table.append(row_out)
 
-        shown = [example for example in mine if example["example_id"] in in_gallery]
+        shown = [example for example in mine if example["example_id"] in draw_rank]
         if shown:
+            control_of = {e["source_example_id"]: e for e in mine if e["kind"] == "displaced"}
             wide = read_recording(root, recording, wide_config)
             for example in shown:
                 onset = int(example["start_sample"]) + int(round(float(example["onset_offset_samples"])))
                 gallery_wide.append(np.asarray(wide[:, onset - before : onset + after], dtype=np.float32))
                 gallery_band.append(np.asarray(band[:, onset - before : onset + after], dtype=np.float32))
+                control = control_of.get(example["example_id"])
+                control_onset = None
+                if control is not None:
+                    control_onset = int(control["start_sample"]) + int(round(float(control["onset_offset_samples"])))
+                found = None if control_onset is None else snippet(band, control_onset, before, after)
+                gallery_control.append(
+                    np.full((band.shape[0], before + after), np.nan, dtype=np.float32) if found is None else found
+                )
                 gallery_center.append(center)
                 gallery_scale.append(scale)
                 gallery_rows.append(
@@ -345,6 +367,11 @@ def collect(
                         "fold": fold,
                         "onset_seconds": onset / sfreq,
                         "channels": channels_of[example["example_id"]],
+                        "draw_rank": draw_rank[example["example_id"]],
+                        "has_control": found is not None,
+                        "control_onset_seconds": None
+                        if found is None or control_onset is None
+                        else control_onset / sfreq,
                     }
                 )
             del wide
@@ -373,6 +400,9 @@ def collect(
             "fold": pl.Int64,
             "onset_seconds": pl.Float64,
             "channels": pl.List(pl.Int64),
+            "draw_rank": pl.Int64,
+            "has_control": pl.Boolean,
+            "control_onset_seconds": pl.Float64,
         },
     ).write_parquet(output / "gallery.parquet")
     np.savez_compressed(
@@ -394,6 +424,7 @@ def collect(
         output / "gallery.npz",
         wide=np.stack(gallery_wide) if gallery_wide else np.zeros((0, n_channels, window), dtype=np.float32),
         band=np.stack(gallery_band) if gallery_band else np.zeros((0, n_channels, window), dtype=np.float32),
+        control=np.stack(gallery_control) if gallery_control else np.zeros((0, n_channels, window), dtype=np.float32),
         center=np.stack(gallery_center) if gallery_center else np.zeros((0, n_channels)),
         scale=np.stack(gallery_scale) if gallery_scale else np.zeros((0, n_channels)),
     )
@@ -415,6 +446,7 @@ def collect(
         "gallery_before_seconds": GALLERY_BEFORE_SECONDS,
         "gallery_after_seconds": GALLERY_AFTER_SECONDS,
         "gallery_quota": quota,
+        "gallery_min_gap_seconds": min_gap,
         "seed": seed,
         "events": len([row for row in event_table if row["kind"] == "event"]),
         "controls": len([row for row in event_table if row["kind"] == "displaced"]),
@@ -778,9 +810,26 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
     second = int(round(sfreq))
     rows_of_gallery = list(gallery.iter_rows(named=True))
     time = (np.arange(wide.shape[2]) - before) / sfreq if wide.size else np.zeros(0)
+    control = None
+    if "control" in snippets.files:
+        control = np.clip(
+            (snippets["control"].astype(np.float64) - snippets["center"][:, :, None]) / snippets["scale"][:, :, None],
+            -clip,
+            clip,
+        )
+
+    def in_draw_order(label: str, with_channels: bool = False) -> list[int]:
+        """The gallery events of a class in the order of the draw, so that the first pages show distinct stretches."""
+        found = [
+            index
+            for index, row in enumerate(rows_of_gallery)
+            if row["label"] == label and (row["channels"] or not with_channels)
+        ]
+        return sorted(found, key=lambda index: (rows_of_gallery[index].get("draw_rank") or 0, index))
+
     summary["gallery"] = {}
     for label in labels:
-        members = [index for index, row in enumerate(rows_of_gallery) if row["label"] == label]
+        members = in_draw_order(label)
         summary["gallery"][label] = len(members)
         for page in range(pages):
             page_members = members[page * per_page : (page + 1) * per_page]
@@ -789,7 +838,9 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
             for view, data, unit in (("wide", wide, "uV"), ("model", model, "units")):
                 columns = 3
                 lines = math.ceil(len(page_members) / columns)
-                figure, axes = plt.subplots(lines, columns, figsize=(8 * columns, 7.5 * lines), squeeze=False)
+                figure, axes = plt.subplots(
+                    lines, columns, figsize=(8 * columns, 7.5 * lines), squeeze=False, constrained_layout=True
+                )
                 for axis in axes.ravel():
                     axis.axis("off")
                 for axis, index in zip(axes.ravel(), page_members):
@@ -800,7 +851,7 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
                         spread = 1.4826 * np.median(np.abs(block), axis=1)
                         step = 8.0 * float(np.median(spread[spread > 0])) if (spread > 0).any() else 1.0
                     else:
-                        step = 8.0
+                        step = MODEL_ROW_UNITS
                     for channel in range(block.shape[0]):
                         marked = channel in entry["channels"]
                         axis.plot(
@@ -820,23 +871,30 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
                         fontsize=8,
                     )
                 name = "1 to 70 Hz" if view == "wide" else "study input (band, robust units, clip)"
-                figure.suptitle(f"{label}: {name}; marked channels in color, marked second in gray", y=1.0)
+                figure.suptitle(f"{label}: {name}; marked channels in color, marked second in gray")
                 save(figure, f"events_{label}_{view}_{page + 1}.png")
 
     # Alignment and variety of the epileptiform events.
     half = int(round(0.3 * sfreq))
     lag = (np.arange(2 * half + 1) - half) / sfreq
-    figure, axes = plt.subplots(len(EPILEPTIFORM), 3, figsize=(20, 4.5 * len(EPILEPTIFORM)), squeeze=False)
+    figure, axes = plt.subplots(
+        len(EPILEPTIFORM), 3, figsize=(20, 4.5 * len(EPILEPTIFORM)), squeeze=False, constrained_layout=True
+    )
     alignment: dict[str, Any] = {}
     for line, label in enumerate(EPILEPTIFORM):
-        members = [index for index, row in enumerate(rows_of_gallery) if row["label"] == label and row["channels"]]
-        whole, around, cluster_of = [], [], []
+        members = in_draw_order(label, with_channels=True)
+        whole, around, cluster_of, around_control = [], [], [], []
         for index in members:
-            trace, near = peak_aligned(model[index], rows_of_gallery[index]["channels"], before, second, half)
+            entry = rows_of_gallery[index]
+            trace, near = peak_aligned(model[index], entry["channels"], before, second, half)
             whole.append(trace)
             if near is not None:
                 around.append(near)
-                cluster_of.append(rows_of_gallery[index]["cluster"])
+                cluster_of.append(entry["cluster"])
+            if control is not None and entry.get("has_control"):
+                near = peak_aligned(control[index], entry["channels"], before, second, half)[1]
+                if near is not None:
+                    around_control.append(near)
         left, middle_axis, right = axes[line]
         if whole:
             stacked = np.stack(whole)
@@ -861,12 +919,23 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
             alignment[label] = {
                 "events": len(around),
                 "clusters": len(set(cluster_of)),
+                "mean_peak": float(near_all[:, half].mean()),
                 "similarity_same_cluster": quantile_summary(similarity[same & off]),
                 "similarity_other_cluster": quantile_summary(similarity[~same]),
             }
-        middle_axis.set_title("Aligned at the peak; black: mean")
+            if around_control:
+                # The largest value of any signal, aligned, gives a peak. The controls show how much of the
+                # mean waveform and of the similarity comes from the alignment alone.
+                control_all = np.stack(around_control)
+                middle_axis.plot(lag, control_all.mean(axis=0), color="0.45", linewidth=1.5, linestyle="--")
+                unit = control_all / np.linalg.norm(control_all, axis=1, keepdims=True).clip(1e-12)
+                pairs = (unit @ unit.T)[~np.eye(len(around_control), dtype=bool)]
+                alignment[label]["controls"] = len(around_control)
+                alignment[label]["mean_peak_of_controls"] = float(control_all[:, half].mean())
+                alignment[label]["similarity_of_controls"] = quantile_summary(pairs)
+        middle_axis.set_title("Aligned at the peak; black: mean; dashed gray: mean of the displaced controls")
         right.set_title("Mean of each cluster with two or more events, scaled to a peak of 1")
-    figure.suptitle("Epileptiform events of the gallery, study input", y=1.0)
+    figure.suptitle("Epileptiform events of the gallery, study input")
     save(figure, "event_alignment.png")
     summary["alignment"] = alignment
 

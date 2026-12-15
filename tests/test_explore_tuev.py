@@ -133,6 +133,20 @@ def test_the_gallery_draw_is_fixed_and_balanced_over_clusters() -> None:
     assert measures.sample_events(events, {}, seed=0) == []
 
 
+def test_the_gallery_draw_takes_distinct_stretches_first() -> None:
+    seconds = {"p0": 0.0, "p1": 1.0, "p2": 2.0, "p3": 3.0, "p4": 20.0, "p5": 21.0}
+    events = [(name, "pled", "0") for name in seconds]
+    place = {name: ("r", at) for name, at in seconds.items()}
+    chosen = measures.sample_events(events, {"pled": 4}, seed=0, place=place, min_gap=8.0)
+    assert len(chosen) == len(set(chosen)) == 4
+    assert abs(seconds[chosen[0]] - seconds[chosen[1]]) >= 8.0, "the two stretches of the run come first"
+    assert measures.sample_events(events, {"pled": 4}, seed=0) == measures.sample_events(events, {"pled": 4}, 0, place)
+    assert sorted(measures.sample_events(events, {"pled": 99}, seed=0, place=place, min_gap=8.0)) == sorted(seconds)
+    other = {name: (name, at) for name, at in seconds.items()}
+    spread = measures.sample_events(events, {"pled": 6}, seed=0, place=other, min_gap=8.0)
+    assert spread == measures.sample_events(events, {"pled": 6}, seed=0), "the rule holds inside a recording only"
+
+
 def test_event_rows_read_the_event_and_its_control(script: SimpleNamespace) -> None:
     model = 0.1 * np.random.default_rng(3).standard_normal((4, 3000))
     model[1, 800] = 50.0
@@ -199,6 +213,12 @@ def test_the_helpers_of_the_figures(script: SimpleNamespace) -> None:
     trace, around = script.peak_aligned(model, [1, 2], 200, 250, 20)
     assert trace[260] == 7.0 and around is not None and around.size == 41 and around[20] == 7.0
     assert script.peak_aligned(model, [2], 200, 250, 300)[1] is None
+    data = np.arange(200.0).reshape(2, 100)
+    cut = script.snippet(data, 10, 5, 20)
+    assert (
+        cut.dtype == np.float32 and np.array_equal(cut, data[:, 5:30]) and script.snippet(data, 80, 5, 20) is not None
+    )
+    assert script.snippet(data, 3, 5, 20) is None and script.snippet(data, 90, 5, 20) is None
     assert script.quantile_summary(np.array([np.nan])) == {"n": 0}
 
 
@@ -265,6 +285,9 @@ def test_collect_and_render_on_a_synthetic_manifest(
     gallery, table = np.load(output / "gallery.npz"), pl.read_parquet(output / "gallery.parquet")
     assert gallery["wide"].shape == gallery["band"].shape == (18, 22, 2000) and gallery["scale"].shape == (18, 22)
     assert table.height == 18 and table["channels"].to_list() == [[0]] * 18
+    assert sorted(table["draw_rank"].to_list()) == list(range(18)) and metadata["gallery_min_gap_seconds"] == 8.0
+    assert gallery["control"].shape == (18, 22, 2000) and np.isnan(gallery["control"]).all()
+    assert not table["has_control"].any(), "this manifest has no displaced control"
 
     assert script.main([*common, "--output", str(output)]) == 2, "an existing directory is not replaced"
     assert script.main([*common, "--output", str(tmp_path / "scaled" / "inside")]) == 2

@@ -225,7 +225,7 @@ What the outcome means for stage 3: the two inputs differ by a patient-specific 
 
 ## Exploratory Analysis
 
-`scripts/explore_tuev.py` describes the training recordings and events before any change of a model (built 2026-12-15, not yet run). It fits nothing and decides nothing. The evaluation set stays closed. The measures are in `src/eeg_compare/eda/measures.py` (NumPy and SciPy only).
+`scripts/explore_tuev.py` describes the training recordings and events before any change of a model (built 2026-12-15; the check on 8 recordings ran the same day, the full run did not yet). It fits nothing and decides nothing. The evaluation set stays closed. The measures are in `src/eeg_compare/eda/measures.py` (NumPy and SciPy only).
 
 **Two commands.** `collect` reads the signal on the HPC and writes tables and arrays to a new directory. `render` draws the figures from that directory. It needs matplotlib and no signal, so it also runs on a copied directory.
 
@@ -239,7 +239,8 @@ What the outcome means for stage 3: the two inputs differ by a patient-specific 
 
 - **Quality measures of a channel:** scale, share of flat seconds, share of the power in 58 to 62 Hz, below 1 Hz and in 30 to 100 Hz, ratio of the mean to the median spectrum (short loud stretches), slope of the spectrum in 2 to 30 Hz, share of samples beyond 20 units and at the clip, kurtosis.
 - **Measures of an event** (study input, marked second): peak on the marked channels with its time, sign and width at half height; channels at half of the peak or more; share of the energy that one spatial pattern times one waveform explains; energy on the marked channels against the energy of the 5 s context. The displaced control of the event gives the same measures on the same channels, away from every mark.
-- **Gallery draw:** 48 events per class and all spike events (up to 150). The clusters of a class take turns in a fixed pseudo-random order, so one patient does not fill a gallery and the choice does not depend on how an event looks.
+- **Gallery draw:** 48 events per class and all spike events (up to 150). The clusters of a class take turns in a fixed pseudo-random order, so one patient does not fill a gallery and the choice does not depend on how an event looks. Marks come in runs, so the draw has two passes: the first takes only events at least 8 s from every event of their class and recording that it took before, and the second fills the rest of the quota. The pages show the events in the order of the draw, so the first pages hold distinct stretches of signal.
+- **Controls of the gallery:** for every gallery event, the same 8 s around its displaced control, in the band of the manifest (`control` in `gallery.npz`). The largest value of any signal, aligned at its peak, gives a mean with a peak. The controls show how much of a mean waveform comes from the alignment alone.
 
 `render` writes:
 
@@ -279,6 +280,16 @@ PYTHONPATH="$PWD/src" python scripts/explore_tuev.py render \
 ```
 
 The tables hold the number of a cluster and the hash of a recording, and no patient identifier. The cluster numbers equal those of the scale audit.
+
+### Check on 8 recordings (2026-12-15, `artifacts/tuev-exploration-smoke`)
+
+The 9 tests passed on the HPC at commit 6d81564. The run read 8 recordings of 8 patients (one with spikes, one with `pled`, none with `gped` or eye movements). Its tables hold 197 events and 197 controls, the counts of the manifest for these recordings. Eight recordings decide nothing about the corpus; the points below are what the full run must confirm or reject.
+
+- **The marks name a part of the events.** In the one `pled` recording, the same discharge repeats every 1.2 to 1.4 s on about 11 left-side channels, and a mark names 3 to 5 of them. In the one spike recording, the same deflection appears on unmarked channels and at unmarked times of the same 8 s. The displaced controls of `pled`, at least 10 s from every mark, have a median peak of 5.9 units against 6.7 for the events, and the event has the higher peak in 56% of the pairs.
+- **The peak is not at the start of the mark.** For `pled` the peak lies 0.47 to 0.62 s after the start (quartiles), and for the 6 spikes 0.34 to 0.57 s.
+- **The events are small in the study input.** The 6 spikes peak at 2.5 to 3.7 units; their controls at 2.0 to 4.5. The marked second on the marked channels holds about 6% of the energy of its 5 s context for spikes and `pled`. An even spread of the energy over the channels and the 5 s gives 3 to 4% for the same number of marked channels.
+- **Unusual recordings.** Three recordings have short stretches of very large amplitude (mean over median spectrum up to 1,784; up to 6.6% of the samples of a channel at the clip). One has a mains line 37 dB above its level, and the spike recording has a broad excess of power above 15 Hz.
+- **Two defects of the first build, corrected after this check:** the gallery pages showed events in the order of time, so one run of marks filled a page; and the mean of events aligned at their peak had no control.
 
 ## Validation Status and Acceptance
 
