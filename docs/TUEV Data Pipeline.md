@@ -330,7 +330,7 @@ A peak at a random time gives 30% in the fourth column. The background class is 
 
 **Removal rules, adopted by the user on 2026-12-16.** Both name a technical defect and use no class label; the labels above only show what each rule costs. (1) Leave out the recording `b2c6041f`. (2) Leave out the segments of 10 s with a median channel RMS above 3 units. A score that is read with a rule must be read without it too.
 
-How the rules are built (2026-12-16, not yet run): `collect` takes `--exclude-recording` (a prefix of the ID, which must name one training recording) and `--max-segment-rms`. Both are off by default, and a run without them equals the run above.
+How the rules are built (2026-12-16; run 002 below used them): `collect` takes `--exclude-recording` (a prefix of the ID, which must name one training recording) and `--max-segment-rms`. Both are off by default, and a run without them equals the run above.
 
 - **The scale does not change.** The rule of the loud segments reads the study input, whose scale comes from all samples of the recording, as the manifest defines it. A robust scale is moved little by 1.6% of loud samples.
 - **What uses the kept signal only:** the two spectra (the pieces of 2 s whose samples are all kept), the share of flat seconds, the tail measures of the amplitude, the events and controls (one whose marked second touches a loud segment is left out and counted), and the gallery.
@@ -348,6 +348,60 @@ PYTHONPATH="$PWD/src" nohup python scripts/explore_tuev.py collect \
   --exclude-recording b2c6041f --max-segment-rms 3 > exploration-002.log 2>&1 &
 PYTHONPATH="$PWD/src" python scripts/explore_tuev.py render \
   --input artifacts/tuev-exploration-002 --output artifacts/tuev-exploration-002-figures
+```
+
+### Run with the removal rules (2026-12-16, `artifacts/tuev-exploration-002`)
+
+The 12 tests of `tests/test_explore_tuev.py` passed on the HPC at commit 2dd9b40. The run used both rules. Its record of the rules equals the post-hoc read of run 001: one recording left out, and 537 loud segments in 98 recordings (1.6% of the segments; 92.5 of 94.0 hours stay).
+
+| What the rules leave out | Count |
+|---|---|
+| Events with an epileptiform or an eye-movement mark | 0 |
+| Artifact events | 61 in loud segments and 2 in the excluded recording, of 1,171 |
+| Background events | 17 of 2,694 |
+| Displaced controls | 53 in loud segments (artifact 21, background 23, `pled` 6, eye movements 2, spikes 1) and 2 in the excluded recording |
+| Gallery events | 3 artifact events, not replaced |
+
+- **The event reads do not change.** For spikes, `gped`, `pled` and eye movements, the counts and the medians of every event measure equal those of run 001; the medians of their controls move by at most 0.03 units. For artifact events, the 95th percentile of the peak falls from the clip (50 units) to 28.
+- **The quality measures improve at fixed limits** (the same 338 recordings, run 001 against run 002):
+
+| Recordings with | Run 001 | Run 002 |
+|---|---|---|
+| Mean over median spectrum above 10 on the median channel | 27 | 4 |
+| The same ratio above 3 | 57 | 26 |
+| More than 0.1% of the samples at the clip on the median channel | 21 | 3 |
+| A kurtosis above 100 on the median channel | 43 | 14 |
+| A flat second on a channel | 3 | 1 |
+
+- **The list of channels at more than 5 robust deviations is no measure of this change.** It counts 260 channels for the kurtosis after the rules and 125 before, because the rules make the bulk of the distribution narrower and the limit moves with it. Fixed limits, as in the table, compare two runs.
+- **The spectra change only by the missing recording.** The figures use the median spectrum, which a few loud pieces do not move. The two recordings of cluster 84 with equally spaced lines stay the most unusual shapes.
+- **The rule does not see one loud channel, by its design.** 557 kept segments (1.7%) in 144 recordings have a channel with an RMS above 10 units, on 2 channels at the median. The ear pair `A1-T3` and the frontal polar pairs hold most of them. One of these segments has a `pled` mark and none a spike or `gped` mark.
+
+**A defect of the rule of the loud segments, found in this run.** The rule reads the study input, which has one scale per channel for the whole recording. In a recording whose level changes for a long time, the scale follows the quieter part, and the rule then removes the other part as loud. The images of the loudest recordings of run 001 (`segments_loudest.png`) show this for the three recordings that lose most:
+
+| Recording (cluster) | Length | Left out | What the image shows |
+|---|---|---|---|
+| `f3ee33aa` (146) | 3,136 s | 34% | About 1,700 s at a very low level with short bursts, then a steady higher level on all channels to the end. The rule removes much of the second part. Its scale is the smallest of the corpus (3 µV) |
+| `dbd0ab66` (183) | 601 s | 35% | A quiet first half, then a loud second half on most channels |
+| `a1848558` (13) | 5,524 s | 26% | About 1,700 s with alternating loud and quiet segments, a normal middle, then again an alternating pattern over a very low level |
+
+Ten recordings hold 66% of the loud segments, and 8 recordings lose more than 10% of their time. So most of what the rule removes is long stretches of a few recordings, and not short artifacts spread over the corpus. I cannot say from the energy alone what these stretches are: a long artifact, a change of the recording conditions, or a state of the brain such as a suppressed background with bursts. None of these recordings holds an epileptiform mark, so the event reads lose nothing. For a model that learns the background, the rule removes these states. After the rule, `f3ee33aa` is still the most unusual recording (ratio of mean to median spectrum 747 on the median channel, against 92 before), because the removal leaves its quiet part with its short bursts.
+
+**What follows.** The rule is safe for the marked events, which was its test. Its meaning for the unmarked signal of the recordings with a long change of level is open until a person sees the traces.
+
+**Trace view (built 2026-12-16, not yet run).** `traces` stores windows of recordings that are named by a prefix of their ID, also where no mark is, and `render-traces` draws them. With no time given, it takes 8 windows of 20 s for a recording: 4 around segments that the rule leaves out and 4 around segments that it keeps, each group spread over the recording. The choice uses the energy of the study input and the time only. `--at` gives the start of a window in seconds instead. A figure of a recording has its energy image on top, with the loud segments, the marks and the places of the windows, and the windows below with all channels. The part of a window that the rule leaves out has a colored background. The row spacing of a window follows its own signal and is in its title. There is one figure in 1 to 70 Hz and one in the study input.
+
+```bash
+PYTHONPATH="$PWD/src" python -m pytest -q tests/test_explore_tuev.py
+
+# the three recordings that lose most, and the two with equally spaced spectral lines; some minutes
+PYTHONPATH="$PWD/src" python scripts/explore_tuev.py traces \
+  --root "$DATA_DIR/v2.0.1/edf" --manifest artifacts/tuev-manifest-clip50-001 \
+  --output artifacts/tuev-traces-001 \
+  --recording f3ee33aa --recording dbd0ab66 --recording a1848558 \
+  --recording f25e28f9 --recording 0b1e1fbf
+PYTHONPATH="$PWD/src" python scripts/explore_tuev.py render-traces \
+  --input artifacts/tuev-traces-001 --output artifacts/tuev-traces-001-figures
 ```
 
 **Limits.** The gallery holds 48 events per class, so the reads of width, similarity and repetition rest on 48 events for `gped` and `pled`. The displaced control is no clean background for the periodic classes, as the measures themselves show. The cluster of a patient and its class are confounded, so every difference between classes at the level of a recording can be a difference between patients. All post-hoc reads were chosen after the figures.

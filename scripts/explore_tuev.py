@@ -26,6 +26,10 @@ Two removal rules can be set for ``collect``, and both are off by default:
 out the segments of 10 s whose median channel RMS in the study input is above
 the limit. Both use the signal only, and no annotation.
 
+``traces`` stores windows of chosen recordings, also where no mark is, and
+``render-traces`` draws them. They show what the rule of the loud segments
+leaves out in one recording.
+
 What the lists mean. A recording or a channel in a list is unusual in one
 measure. The list is a pointer to a trace that a person must look at. It is not a
 removal rule. In EEG the events are themselves outliers: ``segments_by_class.png``
@@ -53,6 +57,8 @@ WIDE_HZ = (1.0, 70.0)
 WIDE_NOTCH_HZ = (60.0,)
 GALLERY_BEFORE_SECONDS = 3.0
 GALLERY_AFTER_SECONDS = 5.0
+TRACE_SECONDS = 20.0
+TRACE_WINDOWS = 8
 MODEL_ROW_UNITS = 6.0  # row spacing of a gallery in the study input, the same on every page
 EVENTS_PER_CLASS = 48
 SPIKE_EVENTS = 150
@@ -1028,11 +1034,260 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
     return summary
 
 
+# ----------------------------------------------------------------------------------------------------- traces
+
+
+def traces(
+    root: Path,
+    manifest_dir: Path,
+    output: Path,
+    prefixes: list[str],
+    at: list[float],
+    window_seconds: float,
+    count: int,
+    max_segment_rms: float,
+) -> dict[str, Any]:
+    """Store windows of chosen training recordings, to see signal that holds no mark.
+
+    For every recording that a prefix names, the windows start at the times ``at``
+    (in seconds). With no time, ``count`` windows are chosen by the energy of the
+    study input alone: half around segments that the rule of the loud segments
+    leaves out at ``max_segment_rms``, and half around segments that it keeps,
+    each spread over the recording (``eeg_compare.eda.measures.choose_windows``).
+    A window that would leave the recording is moved inside it.
+
+    Writes ``traces.npz`` (the windows in 1 to 70 Hz and in the band of the
+    manifest, with the center and the scale of the study input), ``traces.parquet``
+    (one row per window), ``overview.npz`` (the RMS of every channel and segment
+    of each recording, its loud segments and its marks) and ``metadata.json``.
+
+    Raises
+    ------
+    ValueError
+        If the manifest does not scale every channel by recording with a clip, the
+        output exists or lies inside the manifest directory, no prefix is given, a
+        prefix does not name one training recording, a recording is shorter than
+        a window, or a number is not positive.
+    """
+    from dataclasses import replace
+
+    import polars as pl
+
+    from eeg_compare.data.annotations import CLASSES
+    from eeg_compare.data.dataset import TUEVReader
+    from eeg_compare.data.manifest import _read_annotations, load_manifest
+    from eeg_compare.data.recordings import read_recording
+    from eeg_compare.eda import measures
+
+    if output.exists() or output.resolve().is_relative_to(manifest_dir.resolve()):
+        raise ValueError("the output must be a new directory outside the manifest directory")
+    if not prefixes or not window_seconds > 0 or not max_segment_rms > 0:
+        raise ValueError("the traces need a recording, a positive window and a positive limit")
+    manifest = load_manifest(manifest_dir)
+    TUEVReader(root, manifest)  # refuses a manifest of another configuration or runtime
+    config = manifest.config.preprocessing
+    if (config.normalization, config.normalization_scope) != ("mad", "recording") or config.clip is None:
+        raise ValueError("the analysis needs a manifest with the robust scale per recording and a clip")
+    clip, sfreq = float(config.clip), float(config.target_sfreq)
+    band_config = replace(config, normalization="none", clip=None)
+    wide_config = replace(band_config, highpass_hz=WIDE_HZ[0], lowpass_hz=WIDE_HZ[1], notch_hz=WIDE_NOTCH_HZ)
+    labels = tuple(CLASSES.values())
+    training = sorted(
+        (r for r in manifest.recordings if r.official_split == "train" and not r.missing_channels),
+        key=lambda recording: recording.recording_id,
+    )
+    clusters = {name: index for index, name in enumerate(sorted({r.cluster_id for r in training}))}
+    named = resolve_recordings(prefixes, [r.recording_id for r in training])
+    width, segment = int(round(window_seconds * sfreq)), int(round(measures.SEGMENT_SECONDS * sfreq))
+
+    rows: list[dict[str, Any]] = []
+    wide_windows: list[NDArray[np.float32]] = []
+    band_windows: list[NDArray[np.float32]] = []
+    centers: list[NDArray[np.float64]] = []
+    scales: list[NDArray[np.float64]] = []
+    overview: dict[str, NDArray[Any]] = {}
+    recordings: list[dict[str, Any]] = []
+    for recording in (r for r in training if r.recording_id in named):
+        band = np.asarray(read_recording(root, recording, band_config), dtype=np.float64)
+        if band.shape[1] < width:
+            raise ValueError(f"the recording {recording.recording_id[:8]} is shorter than one window")
+        center, scale = measures.robust_scale(band)
+        model = np.clip((band - center[:, None]) / scale[:, None], -clip, clip)
+        rms, _ = measures.segment_measures(model, sfreq)
+        loud = measures.loud_segments(rms, max_segment_rms)
+        keep = measures.keep_mask(model.shape[1], loud, sfreq)
+        del model
+        intervals = [
+            (row.start_seconds, row.stop_seconds, labels.index(CLASSES[row.class_code]))
+            for row in _read_annotations(root, recording)
+        ]
+        if at:
+            starts = [int(round(seconds * sfreq)) for seconds in at]
+        else:
+            middle = [index * segment + segment // 2 for index in measures.choose_windows(loud, count)]
+            starts = [at_sample - width // 2 for at_sample in middle]
+        starts = sorted({min(max(start, 0), band.shape[1] - width) for start in starts})
+        wide = read_recording(root, recording, wide_config)
+        number = len(recordings)
+        for start in starts:
+            wide_windows.append(np.asarray(wide[:, start : start + width], dtype=np.float32))
+            band_windows.append(np.asarray(band[:, start : start + width], dtype=np.float32))
+            centers.append(center)
+            scales.append(scale)
+            rows.append(
+                {
+                    "recording_id": recording.recording_id,
+                    "recording": number,
+                    "cluster": clusters[recording.cluster_id],
+                    "start_seconds": start / sfreq,
+                    "left_out_share": float((~keep[start : start + width]).mean()),
+                }
+            )
+        overview[f"rms_{number}"] = rms.astype(np.float32)
+        overview[f"loud_{number}"] = loud
+        overview[f"marks_{number}"] = measures.segment_marks(rms.shape[0], intervals, len(labels))
+        recordings.append(
+            {
+                "recording_id": recording.recording_id,
+                "cluster": clusters[recording.cluster_id],
+                "seconds": band.shape[1] / sfreq,
+                "loud_segments": int(loud.sum()),
+                "segments": int(loud.size),
+                "windows": len(starts),
+            }
+        )
+        del band, wide
+        sys.stderr.write(f"traces: {recording.recording_id[:8]} read, {len(starts)} windows\n")
+
+    if not rows:
+        raise ValueError("no window was chosen; give a time with --at")
+    output.mkdir(parents=True, exist_ok=False)
+    pl.DataFrame(rows).write_parquet(output / "traces.parquet")
+    np.savez_compressed(
+        output / "traces.npz",
+        wide=np.stack(wide_windows),
+        band=np.stack(band_windows),
+        center=np.stack(centers),
+        scale=np.stack(scales),
+    )
+    np.savez_compressed(output / "overview.npz", **overview)
+    metadata = {
+        "manifest": manifest_dir.name,
+        "config_hash": manifest.metadata["config_hash"],
+        "channels": list(config.channels),
+        "labels": list(labels),
+        "sfreq": sfreq,
+        "clip": clip,
+        "band_hz": [config.highpass_hz, config.lowpass_hz],
+        "wide_hz": list(WIDE_HZ),
+        "wide_notch_hz": list(WIDE_NOTCH_HZ),
+        "segment_seconds": measures.SEGMENT_SECONDS,
+        "window_seconds": window_seconds,
+        "max_segment_rms": max_segment_rms,
+        "times_given": list(at),
+        "recordings": recordings,
+    }
+    (output / "metadata.json").write_text(json.dumps(_json_safe(metadata), indent=2) + "\n", encoding="utf-8")
+    return metadata
+
+
+def render_traces(source: Path, output: Path, columns: int = 2) -> dict[str, Any]:
+    """Draw the windows of a directory of ``traces``: for every recording, its overview and its windows.
+
+    The overview is the RMS of every channel and segment, with the loud segments
+    and the places of the windows. A window shows all channels; the parts that
+    the rule of the loud segments leaves out have a colored background. The row
+    spacing of a window follows its own signal and is in its title, so the shape
+    is visible in every window and the size is read from the title.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import polars as pl
+
+    if output.exists():
+        raise ValueError("the output must be a new directory")
+    metadata = json.loads((source / "metadata.json").read_text(encoding="utf-8"))
+    channels, labels, sfreq, clip = metadata["channels"], metadata["labels"], metadata["sfreq"], metadata["clip"]
+    segment = metadata["segment_seconds"]
+    table = list(pl.read_parquet(source / "traces.parquet").iter_rows(named=True))
+    stored = np.load(source / "traces.npz")
+    overview = np.load(source / "overview.npz")
+    wide = stored["wide"].astype(np.float64) * 1e6
+    model = np.clip(
+        (stored["band"].astype(np.float64) - stored["center"][:, :, None]) / stored["scale"][:, :, None], -clip, clip
+    )
+    output.mkdir(parents=True)
+    time = np.arange(wide.shape[2]) / sfreq
+    written = []
+    for number, recording in enumerate(metadata["recordings"]):
+        members = [index for index, row in enumerate(table) if row["recording"] == number]
+        rms = overview[f"rms_{number}"].astype(np.float64)
+        loud = overview[f"loud_{number}"].astype(bool)
+        marks = overview[f"marks_{number}"].astype(bool)
+        lines = math.ceil(len(members) / columns)
+        for view, data, unit in (("wide", wide, "uV"), ("model", model, "units")):
+            figure = plt.figure(figsize=(11 * columns, 3.2 + 6.5 * lines), constrained_layout=True)
+            grid = figure.add_gridspec(lines + 1, columns, height_ratios=[1.0] + [2.2] * lines)
+            top = figure.add_subplot(grid[0, :])
+            image = np.log10(np.clip(rms.T, 1e-2, None))
+            drawn = top.imshow(image, aspect="auto", origin="lower", cmap="magma", vmin=-0.5, vmax=math.log10(clip))
+            rows_above = len(channels) + 0.3
+            limit = rows_above + 0.6 * (len(labels) + 3)
+            top.plot(np.flatnonzero(loud), np.full(int(loud.sum()), rows_above), "s", markersize=2, color="#c0392b")
+            for i, name in enumerate(labels):
+                found = np.flatnonzero(marks[:, i])
+                top.plot(found, np.full(found.size, rows_above + 0.6 * (i + 1)), "s", markersize=2, color=COLORS[name])
+            for place, index in enumerate(members):
+                start = table[index]["start_seconds"] / segment - 0.5
+                top.axvline(start, color="white", linewidth=0.8)
+                top.text(start, limit - 0.1, " " + chr(ord("a") + place % 26), fontsize=9, ha="left", va="top")
+            top.set_ylim(-0.5, limit)
+            top.set_title(
+                f"{recording['recording_id'][:8]} (cluster {recording['cluster']}), {recording['seconds']:.0f} s: "
+                f"log10 RMS per channel and 10 s segment; first row of squares: the {recording['loud_segments']} "
+                f"loud segments; rows above: marks by class; letters: the windows below",
+                fontsize=10,
+            )
+            figure.colorbar(drawn, ax=top, fraction=0.012)
+            for place, index in enumerate(members):
+                axis = figure.add_subplot(grid[1 + place // columns, place % columns])
+                entry = table[index]
+                block = data[index] - np.median(data[index], axis=1, keepdims=True)
+                spread = 1.4826 * np.median(np.abs(block), axis=1)
+                step = 8.0 * float(np.median(spread[spread > 0])) if (spread > 0).any() else 1.0
+                for channel in range(block.shape[0]):
+                    axis.plot(time, block[channel] - channel * step, color="0.25", linewidth=0.5)
+                first = int(math.floor(entry["start_seconds"] / segment))
+                last = int(math.floor((entry["start_seconds"] + time[-1]) / segment))
+                for part in range(first, min(last, len(loud) - 1) + 1):
+                    if loud[part]:
+                        begin = part * segment - entry["start_seconds"]
+                        axis.axvspan(max(begin, 0.0), min(begin + segment, time[-1]), color="#f5b7b1", zorder=0)
+                axis.set_yticks([-channel * step for channel in range(block.shape[0])])
+                axis.set_yticklabels(channels, fontsize=6)
+                axis.set_xlim(time[0], time[-1])
+                axis.set_ylim(-(block.shape[0] + 1) * step, 2 * step)
+                axis.set_title(
+                    f"window {chr(ord('a') + place % 26)}: from {entry['start_seconds']:.0f} s; "
+                    f"{100 * entry['left_out_share']:.0f}% left out by the rule (colored); row spacing {step:.3g} {unit}",
+                    fontsize=9,
+                )
+            name = "1 to 70 Hz" if view == "wide" else "study input (band, robust units, clip)"
+            figure.suptitle(f"Windows of one recording: {name}")
+            file_name = f"traces_{recording['recording_id'][:8]}_{view}.png"
+            figure.savefig(output / file_name, dpi=110, bbox_inches="tight")
+            plt.close(figure)
+            written.append(file_name)
+    return {"recordings": len(metadata["recordings"]), "windows": len(table), "figures": written}
+
+
 # ------------------------------------------------------------------------------------------------------- main
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run ``collect`` or ``render``; return 0 on success and 2 on an error."""
+    """Run ``collect``, ``render``, ``traces`` or ``render-traces``; return 0 on success and 2 on an error."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     first = commands.add_parser("collect", help="Read the training recordings and write tables and arrays (HPC)")
@@ -1055,6 +1310,18 @@ def main(argv: list[str] | None = None) -> int:
     second.add_argument("--per-page", type=int, default=12, help="Events on a gallery page")
     second.add_argument("--pages", type=int, default=2, help="Gallery pages of a class")
     second.add_argument("--top", type=int, default=10, help="Unusual spectra to draw in color")
+    third = commands.add_parser("traces", help="Store windows of chosen recordings, also where no mark is (HPC)")
+    third.add_argument("--root", type=Path, required=True, help="Folder that holds the official directories")
+    third.add_argument("--manifest", type=Path, required=True, help="A completed manifest directory")
+    third.add_argument("--output", type=Path, required=True, help="New directory, outside the manifest")
+    third.add_argument("--recording", action="append", default=[], help="Prefix of the ID of a recording to show")
+    third.add_argument("--at", type=float, action="append", default=[], help="Start of a window in seconds")
+    third.add_argument("--window-seconds", type=float, default=TRACE_SECONDS, help="Length of a window")
+    third.add_argument("--count", type=int, default=TRACE_WINDOWS, help="Windows of a recording when no time is given")
+    third.add_argument("--max-segment-rms", type=float, default=3.0, help="Limit of the rule of the loud segments")
+    fourth = commands.add_parser("render-traces", help="Draw the windows of a directory of traces (no signal)")
+    fourth.add_argument("--input", type=Path, required=True, help="A directory that traces wrote")
+    fourth.add_argument("--output", type=Path, required=True, help="New directory for the figures")
     args = parser.parse_args(argv)
     try:
         if args.command == "collect":
@@ -1070,6 +1337,21 @@ def main(argv: list[str] | None = None) -> int:
                 args.max_segment_rms,
             )
             sys.stdout.write(json.dumps(_json_safe(metadata), indent=2) + "\n")
+        elif args.command == "traces":
+            metadata = traces(
+                args.root,
+                args.manifest,
+                args.output,
+                args.recording,
+                args.at,
+                args.window_seconds,
+                args.count,
+                args.max_segment_rms,
+            )
+            sys.stdout.write(json.dumps(_json_safe(metadata), indent=2) + "\n")
+        elif args.command == "render-traces":
+            done = render_traces(args.input, args.output)
+            sys.stdout.write(f"{len(done['figures'])} figures written to {args.output}; {done['windows']} windows\n")
         else:
             summary = render(args.input, args.output, args.per_page, args.pages, args.top)
             sys.stdout.write(f"figures written to {args.output}; {summary['recordings']} recordings\n")

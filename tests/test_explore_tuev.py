@@ -454,3 +454,73 @@ def test_collect_applies_the_two_removal_rules(
     summary = json.loads((figures / "summary.json").read_text())
     assert summary["rules"]["loud_segments"] == 1 and (figures / "segments_by_class.png").is_file()
     assert summary["segments"]["spsw"]["n"] == 2 and summary["segments"]["artf"]["n"] == 1, "three kept segments"
+
+
+def test_the_choice_of_windows_follows_the_time_only() -> None:
+    loud = np.array([False, False, True, True, True, False, False, False, True, False])
+    assert measures.choose_windows(loud, 4) == [0, 2, 8, 9], "the first and the last segment of each group"
+    assert measures.choose_windows(np.array([False, True, False, False, False]), 4) == [0, 1, 3, 4]
+    assert measures.choose_windows(np.zeros(3, dtype=bool), 2) == [0, 2], (
+        "with no loud segment the others fill the count"
+    )
+    assert measures.choose_windows(np.array([True, False]), 8) == [0, 1]
+    assert measures.choose_windows(np.zeros(0, dtype=bool), 4) == []
+    with pytest.raises(ValueError, match="positive"):
+        measures.choose_windows(loud, 0)
+
+
+def test_traces_show_what_the_rule_leaves_out(
+    script: SimpleNamespace, corpus_files: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eeg_compare.data.manifest import load_manifest
+
+    root, identities = corpus_files
+    config = PipelineConfig(
+        preprocessing=PreprocessingConfig(
+            input_mode="bipolar",
+            highpass_hz=None,
+            notch_hz=(),
+            lowpass_hz=30.0,
+            normalization="mad",
+            normalization_scope="recording",
+            clip=50.0,
+        ),
+        splits=SplitConfig(n_folds=3),
+    )
+    build_manifest(CorpusLayout(root, "synthetic"), identities, config, tmp_path / "scaled")
+    ids = {r.edf_path: r.recording_id for r in load_manifest(tmp_path / "scaled").recordings}
+    monkeypatch.setattr("eeg_compare.data.recordings.read_recording", _loud_signal)
+    common = ["traces", "--root", str(root), "--manifest", str(tmp_path / "scaled")]
+    one = ["--recording", ids["train/record-1.edf"][:16], "--window-seconds", "10"]
+    output = tmp_path / "traces"
+    assert script.main([*common, "--output", str(output), *one, "--count", "2"]) == 0
+    text = (output / "metadata.json").read_text()
+    metadata = json.loads(text)
+    assert "patient" not in text and metadata["max_segment_rms"] == 3.0 and metadata["times_given"] == []
+    assert metadata["recordings"][0]["loud_segments"] == 1 and metadata["recordings"][0]["windows"] == 2
+    table = pl.read_parquet(output / "traces.parquet")
+    assert table["start_seconds"].to_list() == [0.0, 10.0] and table["left_out_share"].to_list() == [0.0, 1.0]
+    stored, overview = np.load(output / "traces.npz"), np.load(output / "overview.npz")
+    assert stored["wide"].shape == stored["band"].shape == (2, 22, 2500) and stored["scale"].shape == (2, 22)
+    assert np.abs(stored["band"][1]).max() > 5 * np.abs(stored["band"][0, 1:]).max(), "the loud half is 10 times larger"
+    assert overview["loud_0"].tolist() == [False, True] and overview["marks_0"].shape == (2, 6)
+
+    timed = tmp_path / "timed"
+    assert script.main([*common, "--output", str(timed), *one, "--at", "5", "--at", "100"]) == 0
+    table = pl.read_parquet(timed / "traces.parquet")
+    assert table["start_seconds"].to_list() == [5.0, 10.0], "a window that leaves the recording is moved inside it"
+    assert table["left_out_share"].to_list() == [0.5, 1.0]
+
+    assert script.main([*common, "--output", str(output), *one]) == 2, "an existing directory is not replaced"
+    assert script.main([*common, "--output", str(tmp_path / "none")]) == 2, "no recording was named"
+    assert script.main([*common, "--output", str(tmp_path / "none"), "--recording", "no such id"]) == 2
+    long_window = ["--recording", ids["train/record-1.edf"][:16], "--window-seconds", "30"]
+    assert script.main([*common, "--output", str(tmp_path / "none"), *long_window]) == 2
+    assert not (tmp_path / "none").exists()
+
+    pytest.importorskip("matplotlib")
+    figures = tmp_path / "trace-figures"
+    assert script.main(["render-traces", "--input", str(output), "--output", str(figures)]) == 0
+    prefix = ids["train/record-1.edf"][:8]
+    assert (figures / f"traces_{prefix}_wide.png").is_file() and (figures / f"traces_{prefix}_model.png").is_file()
+    assert script.main(["render-traces", "--input", str(output), "--output", str(figures)]) == 2

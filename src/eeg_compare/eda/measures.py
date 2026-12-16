@@ -44,6 +44,7 @@ __all__ = [
     "BANDS",
     "amplitude_measures",
     "band_power",
+    "choose_windows",
     "event_measures",
     "flat_share",
     "keep_mask",
@@ -298,6 +299,37 @@ def keep_mask(
     for index in np.flatnonzero(np.asarray(loud, dtype=bool)):
         keep[int(index) * width : (int(index) + 1) * width] = False
     return keep
+
+
+def choose_windows(loud: NDArray[np.bool_], count: int) -> list[int]:
+    """Segments of a recording to look at: half from the loud ones and half from the others, spread over time.
+
+    Each group gives the segments at evenly spaced places of its own list, so the
+    choice follows the time of the recording and nothing else. When a group has
+    too few segments, the other group fills the count. The result is sorted.
+
+    Raises
+    ------
+    ValueError
+        If the count is not positive.
+    """
+    if count < 1:
+        raise ValueError("the number of windows must be positive")
+    flags = np.asarray(loud, dtype=bool)
+    groups = [np.flatnonzero(flags), np.flatnonzero(~flags)]
+    wanted = [count // 2, count - count // 2]
+    for index in (0, 1):
+        missing = wanted[index] - len(groups[index])
+        if missing > 0:
+            wanted[index] -= missing
+            wanted[1 - index] += missing
+    chosen: set[int] = set()
+    for group, number in zip(groups, wanted):
+        number = min(number, len(group))
+        if number > 0:
+            places = np.unique(np.round(np.linspace(0, len(group) - 1, number)).astype(int))
+            chosen.update(int(group[place]) for place in places)
+    return sorted(chosen)
 
 
 def event_measures(window: FloatArray, marked: Sequence[int], sfreq: float) -> dict[str, float]:
