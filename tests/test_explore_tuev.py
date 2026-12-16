@@ -321,3 +321,136 @@ def test_collect_and_render_on_a_synthetic_manifest(
     assert summary["alignment"]["spsw"]["events"] == 3 and summary["alignment"]["spsw"]["clusters"] == 3
     assert pl.read_csv(figures / "psd_outliers.csv").height == 3
     assert script.main(["render", "--input", str(output), "--output", str(figures)]) == 2
+
+
+def test_the_keep_mask_leaves_loud_stretches_out_of_the_measures(script: SimpleNamespace) -> None:
+    rng = np.random.default_rng(4)
+    data = rng.standard_normal((2, int(120 * SFREQ)))
+    data[1, : int(6 * SFREQ)] *= 20.0
+    freqs, mean, median = measures.welch_spectra(data, SFREQ)
+    everything = np.ones(data.shape[1], dtype=bool)
+    same = measures.welch_spectra(data, SFREQ, keep=everything)
+    assert np.allclose(same[1], mean) and np.allclose(same[2], median), "a mask that keeps all changes nothing"
+    keep = everything.copy()
+    keep[: int(6 * SFREQ)] = False
+    kept = measures.welch_spectra(data, SFREQ, keep=keep)
+    assert measures.spectral_measures(freqs, mean, median)["burst_ratio"][1] > 3.0
+    assert measures.spectral_measures(*kept)["burst_ratio"][1] == pytest.approx(1.0, abs=0.15)
+    with pytest.raises(ValueError, match="no kept piece"):
+        measures.welch_spectra(data, SFREQ, keep=~everything)
+    with pytest.raises(ValueError, match="per sample"):
+        measures.welch_spectra(data, SFREQ, keep=everything[:-1])
+
+    loud = measures.loud_segments(np.array([[1.0, 1.0, 5.0], [4.0, 4.0, 0.1]]), 3.0)
+    assert loud.tolist() == [False, True], "one loud channel does not make a segment loud"
+    assert measures.loud_segments(np.zeros((0, 3)), 3.0).shape == (0,)
+    mask = measures.keep_mask(6250, loud, SFREQ)
+    assert mask.sum() == 3750 and mask[:2500].all() and not mask[2500:5000].any() and mask[5000:].all()
+
+    still = rng.standard_normal((2, int(20 * SFREQ)))
+    still[1, : int(10 * SFREQ)] = 0.5
+    late = np.arange(still.shape[1]) >= int(10 * SFREQ)
+    assert measures.flat_share(still, SFREQ, keep=late).tolist() == [0.0, 0.0]
+    assert np.isnan(measures.flat_share(still, SFREQ, keep=np.zeros(still.shape[1], dtype=bool))).all()
+    scaled = rng.standard_normal((2, 10_000))
+    scaled[1, :100] = 60.0
+    found = measures.amplitude_measures(scaled, 50.0, keep=np.arange(10_000) >= 100)
+    assert found["share_large"].tolist() == [0.0, 0.0] and found["max_abs"][1] < 10.0
+
+    assert (
+        script.resolve_recordings(["abc"], ["abc1", "abd2"]) == {"abc1"} and script.resolve_recordings([], []) == set()
+    )
+    for prefix in ("ab", "", "zz"):
+        with pytest.raises(ValueError, match="must name one"):
+            script.resolve_recordings([prefix], ["abc1", "abd2"])
+
+    model = 0.1 * rng.standard_normal((4, 3000))
+    example = {
+        "example_id": "event",
+        "source_example_id": "event",
+        "kind": "event",
+        "label": "artf",
+        "recording_id": "r",
+        "annotation_start_seconds": 3.0,
+        "annotation_stop_seconds": 4.0,
+        "start_sample": 250,
+        "n_samples": 1250,
+        "onset_offset_samples": 500.0,
+    }
+    control = {**example, "example_id": "control", "kind": "displaced", "start_sample": 1500}
+    keep = np.ones(3000, dtype=bool)
+    keep[800] = False
+    rows = script.event_rows(model, [example, control], {"event": [1]}, SFREQ, 50.0, keep)
+    assert [row["loud"] for row in rows] == [True, False]
+    assert [row["loud"] for row in script.event_rows(model, [example], {"event": [1]}, SFREQ, 50.0)] == [False]
+
+
+def _loud_signal(root: Path, recording: Recording, config: PreprocessingConfig) -> NDArray[np.float32]:
+    """The signal of ``_signal``; the second recording is 10 times larger on all channels in its last 10 s."""
+    data = _signal(root, recording, config)
+    if recording.edf_path.endswith("record-1.edf"):
+        data[:, round(10 * recording.sfreq) :] *= 10.0
+    return data
+
+
+def test_collect_applies_the_two_removal_rules(
+    script: SimpleNamespace, corpus_files: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eeg_compare.data.manifest import load_manifest
+
+    root, identities = corpus_files
+    config = PipelineConfig(
+        preprocessing=PreprocessingConfig(
+            input_mode="bipolar",
+            highpass_hz=None,
+            notch_hz=(),
+            lowpass_hz=30.0,
+            normalization="mad",
+            normalization_scope="recording",
+            clip=50.0,
+        ),
+        splits=SplitConfig(n_folds=3),
+    )
+    build_manifest(CorpusLayout(root, "synthetic"), identities, config, tmp_path / "scaled")
+    ids = {r.edf_path: r.recording_id for r in load_manifest(tmp_path / "scaled").recordings}
+    common = ["collect", "--root", str(root), "--manifest", str(tmp_path / "scaled")]
+
+    monkeypatch.setattr("eeg_compare.data.recordings.read_recording", _signal)
+    nothing = [*common, "--output", str(tmp_path / "nothing"), "--max-segment-rms", "0.5"]
+    assert script.main(nothing) == 2 and not (tmp_path / "nothing").exists(), "every segment is above the limit"
+    assert script.main([*common, "--output", str(tmp_path / "bad"), "--exclude-recording", "no such id"]) == 2
+    assert script.main([*common, "--output", str(tmp_path / "bad"), "--max-segment-rms", "0"]) == 2
+
+    monkeypatch.setattr("eeg_compare.data.recordings.read_recording", _loud_signal)
+    output = tmp_path / "ruled"
+    rules = ["--exclude-recording", ids["train/record-0.edf"][:16], "--max-segment-rms", "3"]
+    assert script.main([*common, "--output", str(output), *rules]) == 0
+    metadata = json.loads((output / "metadata.json").read_text())
+    found = metadata["rules"]
+    assert metadata["recordings_read"] == 2 and metadata["recordings_available"] == 3 and metadata["clusters"] == 2
+    assert found["excluded_recordings"] == [ids["train/record-0.edf"]] and found["max_segment_rms"] == 3.0
+    assert found["loud_segments"] == 1 and found["recordings_with_a_loud_segment"] == 1
+    assert found["loud_share"] == pytest.approx(0.25) and found["recordings_without_kept_signal"] == []
+    assert found["examples_in_loud_segments"] == {"event:artf": 1, "event:bckg": 1}
+    assert metadata["events"] == 10 and metadata["gallery_events"] == 10
+    recordings = pl.read_parquet(output / "recordings.parquet")
+    assert ids["train/record-0.edf"] not in recordings["recording_id"].to_list() and recordings.height == 2 * 22
+    kept = recordings.group_by("recording_id").agg(pl.col("kept_seconds").first(), pl.col("seconds").first())
+    by_id = {row["recording_id"]: row for row in kept.iter_rows(named=True)}
+    assert (
+        by_id[ids["train/record-1.edf"]]["kept_seconds"] == 10.0 and by_id[ids["train/record-1.edf"]]["seconds"] == 20.0
+    )
+    assert by_id[ids["train/record-2.edf"]]["kept_seconds"] == 20.0
+    events = pl.read_parquet(output / "events.parquet")
+    loud_recording = events.filter(pl.col("recording_id") == ids["train/record-1.edf"])
+    assert sorted(loud_recording["label"].to_list()) == ["eyem", "gped", "pled", "spsw"]
+    segments = np.load(output / "segments.npz")
+    assert segments["loud"].sum() == 1 and segments["rms"].shape == (4, 22)
+    assert np.load(output / "spectra.npz")["median"].shape == (2, 22, 251)
+
+    pytest.importorskip("matplotlib")
+    figures = tmp_path / "ruled-figures"
+    assert script.main(["render", "--input", str(output), "--output", str(figures)]) == 0
+    summary = json.loads((figures / "summary.json").read_text())
+    assert summary["rules"]["loud_segments"] == 1 and (figures / "segments_by_class.png").is_file()
+    assert summary["segments"]["spsw"]["n"] == 2 and summary["segments"]["artf"]["n"] == 1, "three kept segments"

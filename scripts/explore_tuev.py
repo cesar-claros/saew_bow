@@ -21,6 +21,11 @@ of the pipeline and writes tables and arrays to a new directory:
 from such a directory. It needs matplotlib and no signal, so it also runs on a
 copied directory.
 
+Two removal rules can be set for ``collect``, and both are off by default:
+``--exclude-recording`` leaves a recording out, and ``--max-segment-rms`` leaves
+out the segments of 10 s whose median channel RMS in the study input is above
+the limit. Both use the signal only, and no annotation.
+
 What the lists mean. A recording or a channel in a list is unusual in one
 measure. The list is a pointer to a trace that a person must look at. It is not a
 removal rule. In EEG the events are themselves outliers: ``segments_by_class.png``
@@ -127,8 +132,12 @@ def event_rows(
     channels_of: dict[str, list[int]],
     sfreq: float,
     clip: float,
+    keep: NDArray[np.bool_] | None = None,
 ) -> list[dict[str, Any]]:
     """The measures of the kept events and displaced controls of one recording.
+
+    With ``keep`` (one value per sample of the recording), a row has ``loud`` set
+    when a sample of its interval is not kept; without it ``loud`` is ``False``.
 
     Parameters
     ----------
@@ -179,22 +188,57 @@ def event_rows(
         row["energy_context"] = float((model[:, first:last] ** 2).sum())
         row["context_samples"] = last - first
         row["clip_share"] = float((np.abs(window[marked]) >= clip).mean())
+        row["loud"] = bool(keep is not None and not keep[onset : onset + length].all())
         rows.append(row)
     return rows
 
 
+def resolve_recordings(prefixes: list[str], known: list[str]) -> set[str]:
+    """The recording IDs that the prefixes name; every prefix must name exactly one known recording.
+
+    Raises
+    ------
+    ValueError
+        If a prefix is empty, or names no recording or more than one.
+    """
+    found = set()
+    for prefix in prefixes:
+        matches = [name for name in known if name.startswith(prefix)] if prefix else []
+        if len(matches) != 1:
+            raise ValueError(f"the prefix {prefix!r} names {len(matches)} training recordings; it must name one")
+        found.add(matches[0])
+    return found
+
+
 def collect(
-    root: Path, manifest_dir: Path, output: Path, limit: int, events_per_class: int, spike_events: int, seed: int
+    root: Path,
+    manifest_dir: Path,
+    output: Path,
+    limit: int,
+    events_per_class: int,
+    spike_events: int,
+    seed: int,
+    exclude: list[str] | None = None,
+    max_segment_rms: float | None = None,
 ) -> dict[str, Any]:
     """Read the training recordings and write the tables and arrays of the analysis to ``output``.
+
+    Two removal rules, both off by default. ``exclude`` names recordings (by a
+    prefix of their ID) that the analysis leaves out. ``max_segment_rms`` leaves out
+    the loud segments of 10 s: those whose median over the channels of the RMS of
+    the study input is above the limit. The scale of a recording stays that of the
+    manifest, from all its samples. The spectra, the quality measures of a channel,
+    the events, the controls and the gallery then use the kept signal only. The
+    segment table keeps every segment with a ``loud`` flag.
 
     Returns the metadata record that is also written as ``metadata.json``.
 
     Raises
     ------
     ValueError
-        If the manifest does not scale every channel by recording with a clip, or
-        the output exists or lies inside the manifest directory.
+        If the manifest does not scale every channel by recording with a clip, the
+        output exists or lies inside the manifest directory, a prefix of ``exclude``
+        does not name one training recording, or the limit is not positive.
     """
     from dataclasses import replace
 
@@ -224,7 +268,11 @@ def collect(
         (r for r in manifest.recordings if r.official_split == "train" and not r.missing_channels),
         key=lambda recording: recording.recording_id,
     )
-    chosen = training[:limit] if limit > 0 else training
+    if max_segment_rms is not None and not max_segment_rms > 0:
+        raise ValueError("the limit of the segment RMS must be positive")
+    excluded = resolve_recordings(list(exclude or []), [r.recording_id for r in training])
+    allowed = [r for r in training if r.recording_id not in excluded]
+    chosen = allowed[:limit] if limit > 0 else allowed
     clusters = {name: index for index, name in enumerate(sorted({r.cluster_id for r in training}))}
     folds = {entry.cluster_id: entry.validation_fold for entry in manifest.assignments}
     lengths = {r.recording_id: resampled_length(r.n_samples, r.sfreq, config.target_sfreq) for r in chosen}
@@ -287,26 +335,40 @@ def collect(
     segment_marks: list[NDArray[np.bool_]] = []
     segment_recording: list[NDArray[np.int32]] = []
     segment_start: list[NDArray[np.float32]] = []
+    segment_loud: list[NDArray[np.bool_]] = []
+    recording_ids: list[str] = []
+    without_signal: list[str] = []
+    removed: dict[str, int] = {}
     freqs: NDArray[np.float64] | None = None
+    piece = int(round(measures.SPECTRUM_SECONDS * sfreq))
 
     for number, recording in enumerate(chosen):
         cluster, fold = clusters[recording.cluster_id], folds[recording.cluster_id]
+        band = np.asarray(read_recording(root, recording, band_config), dtype=np.float64)
+        center, scale = measures.robust_scale(band)
+        scaled = (band - center[:, None]) / scale[:, None]
+        model = np.clip(scaled, -clip, clip)
+        rms, peak = measures.segment_measures(model, sfreq)
+        loud = measures.loud_segments(rms, max_segment_rms) if max_segment_rms is not None else np.zeros(len(rms), bool)
+        keep = measures.keep_mask(model.shape[1], loud, sfreq) if loud.any() else None
+        if keep is not None and int(keep.sum()) < 2 * piece:
+            without_signal.append(recording.recording_id)
+            del band, scaled, model
+            continue
+        index_of_recording = len(recording_ids)
+        recording_ids.append(recording.recording_id)
+
         raw = np.asarray(read_recording(root, recording, raw_config), dtype=np.float64)
-        freqs, mean, median = measures.welch_spectra(raw, sfreq)
+        freqs, mean, median = measures.welch_spectra(raw, sfreq, keep=keep)
         quality = measures.spectral_measures(freqs, mean, median)
-        quality["flat_share"] = measures.flat_share(raw, sfreq)
+        quality["flat_share"] = measures.flat_share(raw, sfreq, keep=keep)
         quality["raw_scale"] = measures.robust_scale(raw)[1]
         seconds = raw.shape[1] / sfreq
         del raw
         spectra_mean.append(mean.astype(np.float32))
         spectra_median.append(median.astype(np.float32))
-
-        band = np.asarray(read_recording(root, recording, band_config), dtype=np.float64)
-        center, scale = measures.robust_scale(band)
-        scaled = (band - center[:, None]) / scale[:, None]
         quality["band_scale"] = scale
-        quality.update(measures.amplitude_measures(scaled, clip))
-        model = np.clip(scaled, -clip, clip)
+        quality.update(measures.amplitude_measures(scaled, clip, keep=keep))
         del scaled
 
         annotations = _read_annotations(root, recording)
@@ -315,12 +377,12 @@ def collect(
         for row in annotations:
             counts[CLASSES[row.class_code]] += 1
             intervals.append((row.start_seconds, row.stop_seconds, labels.index(CLASSES[row.class_code])))
-        rms, peak = measures.segment_measures(model, sfreq)
         segment_rms.append(rms.astype(np.float32))
         segment_peak.append(peak.astype(np.float32))
         segment_marks.append(measures.segment_marks(rms.shape[0], intervals, len(labels)))
-        segment_recording.append(np.full(rms.shape[0], number, dtype=np.int32))
+        segment_recording.append(np.full(rms.shape[0], index_of_recording, dtype=np.int32))
         segment_start.append((np.arange(rms.shape[0]) * measures.SEGMENT_SECONDS).astype(np.float32))
+        segment_loud.append(loud)
 
         for index, channel in enumerate(config.channels):
             row_out: dict[str, Any] = {
@@ -328,6 +390,7 @@ def collect(
                 "cluster": cluster,
                 "fold": fold,
                 "seconds": seconds,
+                "kept_seconds": seconds if keep is None else float(keep.sum()) / sfreq,
                 "channel": channel,
                 "channel_index": index,
             }
@@ -336,11 +399,17 @@ def collect(
             recording_rows.append(row_out)
 
         mine = by_recording.get(recording.recording_id, [])
-        for row_out in event_rows(model, mine, channels_of, sfreq, clip):
+        in_loud = set()
+        for row_out in event_rows(model, mine, channels_of, sfreq, clip, keep):
+            if row_out.pop("loud"):
+                in_loud.add(row_out["example_id"])
+                name = f"{row_out['kind']}:{row_out['label']}"
+                removed[name] = removed.get(name, 0) + 1
+                continue
             row_out["cluster"], row_out["fold"] = cluster, fold
             event_table.append(row_out)
 
-        shown = [example for example in mine if example["example_id"] in draw_rank]
+        shown = [e for e in mine if e["example_id"] in draw_rank and e["example_id"] not in in_loud]
         if shown:
             control_of = {e["source_example_id"]: e for e in mine if e["kind"] == "displaced"}
             wide = read_recording(root, recording, wide_config)
@@ -350,7 +419,7 @@ def collect(
                 gallery_band.append(np.asarray(band[:, onset - before : onset + after], dtype=np.float32))
                 control = control_of.get(example["example_id"])
                 control_onset = None
-                if control is not None:
+                if control is not None and control["example_id"] not in in_loud:
                     control_onset = int(control["start_sample"]) + int(round(float(control["onset_offset_samples"])))
                 found = None if control_onset is None else snippet(band, control_onset, before, after)
                 gallery_control.append(
@@ -410,8 +479,9 @@ def collect(
         freqs=freqs,
         mean=np.stack(spectra_mean),
         median=np.stack(spectra_median),
-        recording_ids=np.array([recording.recording_id for recording in chosen]),
+        recording_ids=np.array(recording_ids),
     )
+    all_loud = np.concatenate(segment_loud)
     np.savez_compressed(
         output / "segments.npz",
         rms=np.concatenate(segment_rms),
@@ -419,6 +489,7 @@ def collect(
         marks=np.concatenate(segment_marks),
         recording=np.concatenate(segment_recording),
         start_seconds=np.concatenate(segment_start),
+        loud=all_loud,
     )
     np.savez_compressed(
         output / "gallery.npz",
@@ -431,9 +502,18 @@ def collect(
     metadata = {
         "manifest": manifest_dir.name,
         "config_hash": manifest.metadata["config_hash"],
-        "recordings_read": len(chosen),
+        "recordings_read": len(recording_ids),
         "recordings_available": len(training),
-        "clusters": len({recording.cluster_id for recording in chosen}),
+        "clusters": len({r.cluster_id for r in chosen if r.recording_id not in without_signal}),
+        "rules": {
+            "excluded_recordings": sorted(excluded),
+            "max_segment_rms": max_segment_rms,
+            "recordings_without_kept_signal": without_signal,
+            "loud_segments": int(all_loud.sum()),
+            "loud_share": float(all_loud.mean()) if all_loud.size else 0.0,
+            "recordings_with_a_loud_segment": len({int(i) for i in np.concatenate(segment_recording)[all_loud]}),
+            "examples_in_loud_segments": dict(sorted(removed.items())),
+        },
         "channels": list(config.channels),
         "labels": list(labels),
         "sfreq": sfreq,
@@ -586,6 +666,7 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
     snippets = np.load(source / "gallery.npz")
     output.mkdir(parents=True)
     summary: dict[str, Any] = {"source": source.name, "recordings": metadata["recordings_read"]}
+    summary["rules"] = metadata.get("rules")
 
     def save(figure: Any, name: str) -> None:
         figure.savefig(output / name, dpi=110, bbox_inches="tight")
@@ -698,8 +779,10 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
     save(figure, "channel_profile.png")
 
     # Segments: energy of marked and unmarked segments, and the loudest recordings.
-    rms = segments["rms"].astype(np.float64)
-    marks = segments["marks"].astype(bool)
+    # With a rule on loud segments, the figures show the segments that the rule keeps.
+    kept_segments = ~segments["loud"] if "loud" in segments.files else np.ones(len(segments["rms"]), dtype=bool)
+    rms = segments["rms"].astype(np.float64)[kept_segments]
+    marks = segments["marks"].astype(bool)[kept_segments]
     middle_rms = np.median(rms, axis=1) if rms.size else np.zeros(0)
     unmarked = ~marks.any(axis=1)
     figure, axis = plt.subplots(figsize=(10, 6))
@@ -728,12 +811,14 @@ def render(source: Path, output: Path, per_page: int = 12, pages: int = 2, top: 
             for i, name in enumerate(labels)
         }
     axis.set_xlabel("log10 of the median over the channels of the segment RMS (robust units)")
-    axis.set_title("Energy of 10 s segments, by the class of the marks inside (dotted: 99% of unmarked)")
+    left_out = int((~kept_segments).sum())
+    note = f"; {left_out} loud segments left out" if left_out else ""
+    axis.set_title(f"Energy of 10 s segments, by the class of the marks inside (dotted: 99% of unmarked){note}")
     axis.legend(fontsize=8)
     save(figure, "segments_by_class.png")
     summary["segments"] = segment_summary
 
-    recording_of = segments["recording"]
+    recording_of = segments["recording"][kept_segments]
     loud_share = np.zeros(len(ids))
     for index in range(len(ids)):
         own = middle_rms[recording_of == index]
@@ -958,6 +1043,12 @@ def main(argv: list[str] | None = None) -> int:
     first.add_argument("--events-per-class", type=int, default=EVENTS_PER_CLASS, help="Gallery events of a class")
     first.add_argument("--spike-events", type=int, default=SPIKE_EVENTS, help="Gallery events of the spike class")
     first.add_argument("--seed", type=int, default=0, help="Seed of the gallery draw")
+    first.add_argument(
+        "--exclude-recording", action="append", default=[], help="Prefix of the ID of a recording to leave out"
+    )
+    first.add_argument(
+        "--max-segment-rms", type=float, default=None, help="Leave out 10 s segments above this median channel RMS"
+    )
     second = commands.add_parser("render", help="Draw the figures from a directory of collect (no signal)")
     second.add_argument("--input", type=Path, required=True, help="A directory that collect wrote")
     second.add_argument("--output", type=Path, required=True, help="New directory for the figures")
@@ -968,7 +1059,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "collect":
             metadata = collect(
-                args.root, args.manifest, args.output, args.limit, args.events_per_class, args.spike_events, args.seed
+                args.root,
+                args.manifest,
+                args.output,
+                args.limit,
+                args.events_per_class,
+                args.spike_events,
+                args.seed,
+                args.exclude_recording,
+                args.max_segment_rms,
             )
             sys.stdout.write(json.dumps(_json_safe(metadata), indent=2) + "\n")
         else:

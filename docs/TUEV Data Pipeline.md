@@ -291,6 +291,67 @@ The 9 tests passed on the HPC at commit 6d81564. The run read 8 recordings of 8 
 - **Unusual recordings.** Three recordings have short stretches of very large amplitude (mean over median spectrum up to 1,784; up to 6.6% of the samples of a channel at the clip). One has a mains line 37 dB above its level, and the spike recording has a broad excess of power above 15 Hz.
 - **Two defects of the first build, corrected after this check:** the gallery pages showed events in the order of time, so one run of marks filled a page; and the mean of events aligned at their peak had no control.
 
+### Full run (2026-12-15, `artifacts/tuev-exploration-001`)
+
+The run read all 339 training recordings of 274 patients (94.1 h) at commit 5d76875. Its tables hold 7,963 events and 7,963 displaced controls, the counts of the manifest. The pytest output for 5d76875 was not sent. The reads below describe; they decide nothing. The reads marked "post hoc" were chosen after the figures were seen (`artifacts/tuev-exploration-001-posthoc.py`, not in the repository).
+
+**Events against their displaced controls.** Study input (1 to 30 Hz, robust units), marked second, marked channels. The last two columns are post hoc: the share of pairs in which the event has the higher value, as a mean over patients with a patient bootstrap interval (chance 0.5).
+
+| Class | Events (patients) | Peak, event against control (median) | Peak within 0.15 s of the middle of the mark | Marked channels (median) | Peak higher than control | Energy share higher than control |
+|---|---|---|---|---|---|---|
+| `spsw` | 105 (24) | 5.2 against 3.3 | 75% | 4 | 0.74 (0.63 to 0.85) | 0.79 (0.68 to 0.89) |
+| `gped` | 1,986 (25) | 4.2 against 3.9 | 40% | 3 | 0.64 (0.57 to 0.70) | 0.61 (0.56 to 0.67) |
+| `pled` | 1,635 (23) | 4.5 against 4.1 | 62% | 2 | 0.63 (0.57 to 0.70) | 0.66 (0.61 to 0.71) |
+| `eyem` | 372 (33) | 11.4 against 2.8 | 64% | 2 | 0.89 (0.83 to 0.95) | 0.92 (0.87 to 0.96) |
+| `artf` | 1,171 (117) | 4.2 against 3.5 | 31% | 3 | 0.72 (0.67 to 0.76) | 0.59 (0.54 to 0.65) |
+| `bckg` | 2,694 (180) | 3.7 against 3.9 | 28% | 22 | 0.44 (0.41 to 0.47) | 0.46 (0.44 to 0.49) |
+
+A peak at a random time gives 30% in the fourth column. The background class is the negative control, and it reads 0.44 to 0.46: background marks lie on stretches that are a little quieter than the displaced contexts. So about 0.05 of any value in the last two columns can come from the choice of the stretch.
+
+- **The annotators put the event in the middle of the mark** for spikes, `pled` and eye movements (standard deviation of the peak time 0.15 s for spikes). The marks of `gped` have no such place: the peak is almost as probable at any time of the second.
+- **Eye movements are the one class with a waveform of its own.** They are large, they lie on few channels, one spatial pattern times one waveform explains 83% of the energy of the second (44% for the controls), and two events of different patients correlate at 0.82 around the peak.
+- **Spikes differ from the background by size and width, not by a shape of their own** (post hoc). The peak is 51 µV at the median (36 to 78) and 88 ms wide at half height; a background peak is 26 µV and 28 ms. In 0.2 s around the peak, two spikes of different patients correlate at 0.74 and two of one patient at 0.79, but a spike and a peak of a control correlate at 0.65, and two control peaks at 0.57. The mean of the spikes aligned at their peak (5.5 units) has the shape of the mean of the aligned controls (3.7 units).
+- **The band of the model does not blunt the spikes** (post hoc). On the 103 gallery spikes, the width at half height is 88 ms in 1 to 30 Hz and 84 ms in 1 to 70 Hz, and the peak is 2% higher in the wider band. 40% of them are narrower than 70 ms. So most marked events of this class are sharp waves.
+- **Periodic discharges are a state of the recording.** The measures of a marked second of `gped` equal those of its control, which is at least 10 s from every mark. The galleries show the pattern through the whole 8 s in the clear cases. A simple measure of repetition does not capture it: the largest autocorrelation at lags of 0.3 to 3 s is 0.29 for the event windows and 0.27 for the control windows, and above 0.5 in 10% and 15% of them (post hoc).
+- **The marked second holds little of the energy.** The marked channels of the marked second hold 6% of the energy of the 5 s context for spikes, and 2.5% for `gped` and `pled` (controls: 3%, 2.2% and 1.8%).
+- **The marks name a part of the channels.** A spike has 4 marked channels at the median, and the galleries show the same deflection on unmarked channels in most panels. My measure `extent` (channels at half of the peak) is not usable: half of a peak of 5 units is the level of the background peaks, so it counts 18 to 20 channels for every class but the eye movements.
+- **One patient holds 35% of the `gped` events** (702 of 1,986). A spike patient has 3 events at the median.
+
+**Recordings.**
+
+- **One recording is not an EEG signal.** `b2c6041f` (cluster 202, 300 s, 88 artifact rows) has a scale of 4.7 mV, about 400 times the median of 11.9 µV, and a spectrum of equally spaced lines.
+- **Two of the seven recordings of one patient (cluster 84) have spectra with lines at multiples of 12.5 Hz or of 5 Hz.** In the five others, the mains line holds 71% to 99.5% of the power in 1 to 100 Hz.
+- **Mains interference** holds more than half of the power in 1 to 100 Hz on the median channel of 19 recordings (12 patients). The band of the manifest removes it; the band of 1 to 70 Hz needs its notch.
+- **Flat signal** is rare: 3 recordings have flat seconds, at most 1% of the time of a channel.
+- **Short loud stretches** (mean over median spectrum above 10 on the median channel) are in 26 recordings of 26 patients. None of them holds a spike or a `gped` mark, and one holds `pled` marks. So the recordings with heavy artifacts are those of the patients with background and artifact marks only.
+- **The shape of the spectrum follows the class of the patient.** Recordings with epileptiform marks have 5 to 8 dB more power at 2 to 5 Hz, relative to their level, than recordings with none. Four of the ten most unusual shapes belong to `gped` recordings. A removal rule on the shape of the spectrum would remove patients by class.
+
+**Loud segments (post hoc).** 537 of the 33,753 segments of 10 s (1.6%) have a median over the channels of the RMS above 3 units. They lie in 98 recordings, and 10 recordings hold 66% of them. None of the 446 segments with a spike, `gped` or `pled` mark is among them (17 of the 366 segments with an artifact mark are). The 99th percentile of the unmarked segments gives the same picture: no segment with an epileptiform mark is above it.
+
+**Removal rules, adopted by the user on 2026-12-16.** Both name a technical defect and use no class label; the labels above only show what each rule costs. (1) Leave out the recording `b2c6041f`. (2) Leave out the segments of 10 s with a median channel RMS above 3 units. A score that is read with a rule must be read without it too.
+
+How the rules are built (2026-12-16, not yet run): `collect` takes `--exclude-recording` (a prefix of the ID, which must name one training recording) and `--max-segment-rms`. Both are off by default, and a run without them equals the run above.
+
+- **The scale does not change.** The rule of the loud segments reads the study input, whose scale comes from all samples of the recording, as the manifest defines it. A robust scale is moved little by 1.6% of loud samples.
+- **What uses the kept signal only:** the two spectra (the pieces of 2 s whose samples are all kept), the share of flat seconds, the tail measures of the amplitude, the events and controls (one whose marked second touches a loud segment is left out and counted), and the gallery.
+- **What keeps every segment:** `segments.npz`, with a `loud` flag. The segment figures of `render` show the kept segments.
+- **The rest of a recording that is shorter than one segment** has no value of the rule and is kept. A recording with less than 4 s of kept signal is left out and named in the record.
+- **The gallery draw is made before the signal is read.** An event of the draw in a loud segment is left out and not replaced, so a class can have fewer events than its quota.
+- **Not built:** the rules are in the exploratory analysis only. The exposure plans and the training inputs of the slice do not use them.
+
+```bash
+PYTHONPATH="$PWD/src" python -m pytest -q tests/test_explore_tuev.py
+
+PYTHONPATH="$PWD/src" nohup python scripts/explore_tuev.py collect \
+  --root "$DATA_DIR/v2.0.1/edf" --manifest artifacts/tuev-manifest-clip50-001 \
+  --output artifacts/tuev-exploration-002 \
+  --exclude-recording b2c6041f --max-segment-rms 3 > exploration-002.log 2>&1 &
+PYTHONPATH="$PWD/src" python scripts/explore_tuev.py render \
+  --input artifacts/tuev-exploration-002 --output artifacts/tuev-exploration-002-figures
+```
+
+**Limits.** The gallery holds 48 events per class, so the reads of width, similarity and repetition rest on 48 events for `gped` and `pled`. The displaced control is no clean background for the periodic classes, as the measures themselves show. The cluster of a patient and its class are confounded, so every difference between classes at the level of a recording can be a difference between patients. All post-hoc reads were chosen after the figures.
+
 ## Validation Status and Acceptance
 
 Local checks cover Python syntax, Ruff, mypy on the package, import isolation, TOML parsing, and static review. Mypy uses the configured missing-import handling, so it does not check the calls into Torch, MNE or Polars; repeat it with the installed HPC dependencies. The suite of 133 tests passed on the HPC on 2026-11-24 (`python -m pytest -q`, 133 passed in 9.77 s; Python 3.12.15, MNE 1.13.2, NumPy 2.3.5, SciPy 1.17.1, Polars 1.44.2). The tests cover annotation policies, channel mapping, resampling timing, split leakage, manifest integrity, dataset collation, normalization masks, cache integrity, cluster kinds, stratified folds, row weights, the conflict rules and report, displaced controls, identical EDF files, the runtime scopes, the two audit scripts and the comparison adapters.

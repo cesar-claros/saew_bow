@@ -46,6 +46,8 @@ __all__ = [
     "band_power",
     "event_measures",
     "flat_share",
+    "keep_mask",
+    "loud_segments",
     "robust_scale",
     "sample_events",
     "segment_marks",
@@ -84,8 +86,14 @@ def robust_scale(data: FloatArray) -> tuple[NDArray[np.float64], NDArray[np.floa
     return center, np.maximum(mad, 0.01 * centered.std(axis=-1)).clip(1e-12)
 
 
+def _median_bias(count: int) -> float:
+    """The bias of the median of ``count`` periodograms against their mean, as SciPy corrects it."""
+    twice = 2.0 * np.arange(1.0, (count - 1) // 2 + 1)
+    return float(1.0 + np.sum(1.0 / (twice + 1.0) - 1.0 / twice))
+
+
 def welch_spectra(
-    data: FloatArray, sfreq: float, seconds: float = SPECTRUM_SECONDS
+    data: FloatArray, sfreq: float, seconds: float = SPECTRUM_SECONDS, keep: NDArray[np.bool_] | None = None
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """The frequencies ``(F,)`` and the mean and the median Welch spectrum ``(C, F)`` of ``(C, S)`` data.
 
@@ -94,22 +102,47 @@ def welch_spectra(
     moved by a few loud pieces, and the mean spectrum is. Their ratio shows how
     much of the power comes from short loud stretches.
 
+    With ``keep`` (one value per sample), only the pieces whose samples are all
+    kept enter the two spectra. The pieces are the same as without it.
+
     Raises
     ------
     ValueError
-        If the data are shorter than one piece.
+        If the data are shorter than one piece, ``keep`` has another length, or no piece is kept.
     """
     values = _matrix(data, "the spectrum")
     piece = int(round(seconds * sfreq))
     if piece < 2 or values.shape[1] < piece:
         raise ValueError("the spectrum needs at least one piece of the signal")
-    freqs, mean = signal.welch(
-        values, fs=sfreq, window="hann", nperseg=piece, noverlap=piece // 2, detrend="constant", average="mean"
+    if keep is None:
+        freqs, mean = signal.welch(
+            values, fs=sfreq, window="hann", nperseg=piece, noverlap=piece // 2, detrend="constant", average="mean"
+        )
+        _, median = signal.welch(
+            values, fs=sfreq, window="hann", nperseg=piece, noverlap=piece // 2, detrend="constant", average="median"
+        )
+        return np.asarray(freqs, dtype=np.float64), np.asarray(mean, dtype=np.float64), np.asarray(median, np.float64)
+    kept = np.asarray(keep, dtype=bool)
+    if kept.shape != (values.shape[1],):
+        raise ValueError("the spectrum needs one keep value per sample")
+    freqs, _, power = signal.spectrogram(
+        values,
+        fs=sfreq,
+        window="hann",
+        nperseg=piece,
+        noverlap=piece // 2,
+        detrend="constant",
+        scaling="density",
+        mode="psd",
     )
-    _, median = signal.welch(
-        values, fs=sfreq, window="hann", nperseg=piece, noverlap=piece // 2, detrend="constant", average="median"
-    )
-    return np.asarray(freqs, dtype=np.float64), np.asarray(mean, dtype=np.float64), np.asarray(median, np.float64)
+    starts = np.arange(power.shape[-1]) * (piece - piece // 2)
+    dropped = np.concatenate([[0], np.cumsum(~kept)])
+    whole = dropped[starts + piece] == dropped[starts]
+    if not whole.any():
+        raise ValueError("the spectrum has no kept piece")
+    chosen = np.asarray(power, dtype=np.float64)[..., whole]
+    median = np.median(chosen, axis=-1) / _median_bias(chosen.shape[-1])
+    return np.asarray(freqs, dtype=np.float64), chosen.mean(axis=-1), median
 
 
 def band_power(freqs: FloatArray, psd: FloatArray, low: float, high: float) -> NDArray[np.float64]:
@@ -161,25 +194,40 @@ def spectral_measures(freqs: FloatArray, mean: FloatArray, median: FloatArray) -
     return out
 
 
-def flat_share(data: FloatArray, sfreq: float, seconds: float = FLAT_SECONDS) -> NDArray[np.float64]:
-    """The share ``(C,)`` of the windows of ``seconds`` in which a channel does not change at all."""
+def flat_share(
+    data: FloatArray, sfreq: float, seconds: float = FLAT_SECONDS, keep: NDArray[np.bool_] | None = None
+) -> NDArray[np.float64]:
+    """The share ``(C,)`` of the windows of ``seconds`` in which a channel does not change at all.
+
+    With ``keep`` (one value per sample), only the windows whose samples are all kept
+    count; with no such window the share is NaN.
+    """
     values = _matrix(data, "the flat share")
     width = int(round(seconds * sfreq))
     count = values.shape[1] // width if width > 0 else 0
     if count == 0:
         raise ValueError("the flat share needs at least one window of the signal")
     windows = values[:, : count * width].reshape(values.shape[0], count, width)
-    return (np.ptp(windows, axis=-1) == 0).mean(axis=-1)
+    flat = np.ptp(windows, axis=-1) == 0
+    if keep is None:
+        return flat.mean(axis=-1)
+    whole = np.asarray(keep, dtype=bool)[: count * width].reshape(count, width).all(axis=-1)
+    return flat[:, whole].mean(axis=-1) if whole.any() else np.full(values.shape[0], np.nan)
 
 
-def amplitude_measures(scaled: FloatArray, clip: float) -> dict[str, NDArray[np.float64]]:
+def amplitude_measures(
+    scaled: FloatArray, clip: float, keep: NDArray[np.bool_] | None = None
+) -> dict[str, NDArray[np.float64]]:
     """Tail measures ``(C,)`` of a recording in robust units, before the clip.
 
     ``share_large`` is the share of samples beyond 20 units, ``share_at_clip`` the
     share that the clip of the study changes, ``max_abs`` the largest value, and
     ``kurtosis`` the kurtosis (3 for a normal distribution; NaN for a flat channel).
+    With ``keep`` (one value per sample), only the kept samples count.
     """
     values = _matrix(scaled, "the amplitude")
+    if keep is not None:
+        values = _matrix(values[:, np.asarray(keep, dtype=bool)], "the kept amplitude")
     size = np.abs(values)
     return {
         "share_large": (size > LARGE_UNITS).mean(axis=-1),
@@ -220,6 +268,36 @@ def segment_marks(
         if first < last:
             marks[first:last, index] = True
     return marks
+
+
+def loud_segments(rms: FloatArray, limit: float) -> NDArray[np.bool_]:
+    """The segments whose median over the channels of the RMS ``(segments, C)`` is above ``limit``.
+
+    The median over the channels asks for a stretch that is loud on half of the
+    channels or more. One loud channel does not make a segment loud. The rule uses
+    the energy of the study input only, and no annotation.
+    """
+    values = np.asarray(rms, dtype=np.float64)
+    if values.ndim != 2:
+        raise ValueError("the loud segments need (segments, channels) values")
+    if values.shape[0] == 0:
+        return np.zeros(0, dtype=bool)
+    return np.median(values, axis=1) > limit
+
+
+def keep_mask(
+    n_samples: int, loud: NDArray[np.bool_], sfreq: float, seconds: float = SEGMENT_SECONDS
+) -> NDArray[np.bool_]:
+    """One value per sample: ``False`` inside a loud segment, ``True`` elsewhere.
+
+    The rest at the end of a recording, which is shorter than one segment and has
+    no value of the rule, is kept.
+    """
+    width = int(round(seconds * sfreq))
+    keep = np.ones(n_samples, dtype=bool)
+    for index in np.flatnonzero(np.asarray(loud, dtype=bool)):
+        keep[int(index) * width : (int(index) + 1) * width] = False
+    return keep
 
 
 def event_measures(window: FloatArray, marked: Sequence[int], sfreq: float) -> dict[str, float]:
