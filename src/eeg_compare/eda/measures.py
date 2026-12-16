@@ -51,6 +51,7 @@ __all__ = [
     "loud_segments",
     "robust_scale",
     "sample_events",
+    "segment_level",
     "segment_marks",
     "segment_measures",
     "spectral_measures",
@@ -271,19 +272,56 @@ def segment_marks(
     return marks
 
 
-def loud_segments(rms: FloatArray, limit: float) -> NDArray[np.bool_]:
+def segment_level(rms: FloatArray, scale: FloatArray) -> NDArray[np.float64]:
+    """The level ``(segments,)`` of every segment in the unit of ``scale``.
+
+    ``rms`` ``(segments, C)`` is the RMS of the study input in robust units, and
+    ``scale`` ``(C,)`` the scale of every channel. Their product is the RMS of a
+    channel in the unit of the signal; the level is its median over the channels.
+    Two recordings can be compared by this level, and not by the robust units.
+    """
+    values = np.asarray(rms, dtype=np.float64)
+    factors = np.asarray(scale, dtype=np.float64)
+    if values.ndim != 2 or factors.shape != (values.shape[1],):
+        raise ValueError("the level needs (segments, channels) values and one scale per channel")
+    if values.shape[0] == 0:
+        return np.zeros(0, dtype=np.float64)
+    return np.asarray(np.median(values * factors[None, :], axis=1), dtype=np.float64)
+
+
+def loud_segments(
+    rms: FloatArray, limit: float, level: FloatArray | None = None, min_level: float | None = None
+) -> NDArray[np.bool_]:
     """The segments whose median over the channels of the RMS ``(segments, C)`` is above ``limit``.
 
     The median over the channels asks for a stretch that is loud on half of the
     channels or more. One loud channel does not make a segment loud. The rule uses
     the energy of the study input only, and no annotation.
+
+    The robust units compare a segment with its own recording. In a recording that
+    is almost flat for a long time, an ordinary signal is then "loud". With ``level``
+    (one value per segment, ``segment_level``) and ``min_level``, a segment is loud
+    only if its level is also above ``min_level``.
+
+    Raises
+    ------
+    ValueError
+        If only one of ``level`` and ``min_level`` is given, or ``level`` has another length.
     """
     values = np.asarray(rms, dtype=np.float64)
     if values.ndim != 2:
         raise ValueError("the loud segments need (segments, channels) values")
+    if (level is None) != (min_level is None):
+        raise ValueError("the level of the segments and its limit come together")
     if values.shape[0] == 0:
         return np.zeros(0, dtype=bool)
-    return np.median(values, axis=1) > limit
+    loud = np.median(values, axis=1) > limit
+    if level is not None and min_level is not None:
+        levels = np.asarray(level, dtype=np.float64)
+        if levels.shape != loud.shape:
+            raise ValueError("the loud segments need one level per segment")
+        loud &= levels > min_level
+    return np.asarray(loud, dtype=bool)
 
 
 def keep_mask(

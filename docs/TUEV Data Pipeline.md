@@ -389,7 +389,7 @@ Ten recordings hold 66% of the loud segments, and 8 recordings lose more than 10
 
 **What follows.** The rule is safe for the marked events, which was its test. Its meaning for the unmarked signal of the recordings with a long change of level is open until a person sees the traces.
 
-**Trace view (built 2026-12-16, not yet run).** `traces` stores windows of recordings that are named by a prefix of their ID, also where no mark is, and `render-traces` draws them. With no time given, it takes 8 windows of 20 s for a recording: 4 around segments that the rule leaves out and 4 around segments that it keeps, each group spread over the recording. The choice uses the energy of the study input and the time only. `--at` gives the start of a window in seconds instead. A figure of a recording has its energy image on top, with the loud segments, the marks and the places of the windows, and the windows below with all channels. The part of a window that the rule leaves out has a colored background. The row spacing of a window follows its own signal and is in its title. There is one figure in 1 to 70 Hz and one in the study input.
+**Trace view (built 2026-12-16; its run is below).** `traces` stores windows of recordings that are named by a prefix of their ID, also where no mark is, and `render-traces` draws them. With no time given, it takes 8 windows of 20 s for a recording: 4 around segments that the rule leaves out and 4 around segments that it keeps, each group spread over the recording. The choice uses the energy of the study input and the time only. `--at` gives the start of a window in seconds instead. A figure of a recording has its energy image on top, with the loud segments, the marks and the places of the windows, and the windows below with all channels. The part of a window that the rule leaves out has a colored background. The row spacing of a window follows its own signal and is in its title. There is one figure in 1 to 70 Hz and one in the study input.
 
 ```bash
 PYTHONPATH="$PWD/src" python -m pytest -q tests/test_explore_tuev.py
@@ -402,6 +402,62 @@ PYTHONPATH="$PWD/src" python scripts/explore_tuev.py traces \
   --recording f25e28f9 --recording 0b1e1fbf
 PYTHONPATH="$PWD/src" python scripts/explore_tuev.py render-traces \
   --input artifacts/tuev-traces-001 --output artifacts/tuev-traces-001-figures
+```
+
+### Traces of five recordings (2026-12-16, `artifacts/tuev-traces-001`)
+
+The 14 tests passed on the HPC at commit 3b410f7. The run stored 8 windows of 20 s for each of five recordings. I read the figures myself; I am not a clinical reader of EEG, so every name of a pattern below is my reading and not a finding. The reads marked "post hoc" come from `artifacts/tuev-exploration-002-posthoc.py` (not in the repository).
+
+| Recording (cluster) | What the windows show | What the rule of the loud segments does there |
+|---|---|---|
+| `f3ee33aa` (146) | The first 28 minutes are almost flat: 0.6 to 0.8 µV on the median channel, with artifacts on two channels. From about 2,000 s the signal looks like a continuous EEG of low amplitude (4 to 8 µV), with a rhythm near 6 Hz | **Wrong.** It keeps the flat part and removes the part that looks like EEG. None of its 108 loud segments is above 20 µV |
+| `a1848558` (13) | Large swings and saturated steps on all channels in the first 28 minutes, with normal stretches between them; square pulses of more than 1 mV on all channels at the end. Near 4,100 s: complexes every 1.3 to 2 s over a very low level. Near 5,490 s: a rhythmic activity that grows over some seconds | **Right for the artifacts.** 141 of its 143 loud segments are above 20 µV. It keeps the stretch with the repeated complexes, which holds no mark |
+| `dbd0ab66` (183) | Fast activity of large amplitude and large swings on many channels through the whole recording, denser in the second half (up to 11 mV) | **Partly.** It removes the second half; the first half that it keeps is also heavy with artifacts |
+| `f25e28f9` (84) | A regular oscillation of constant amplitude (about 40 µV, near 12.5 Hz) on the channels of the electrode C3 for the first 175 s. It stops within a second, and an ordinary low signal follows | Nothing: the oscillation holds half of the recording, so it sets the scale |
+| `0b1e1fbf` (84) | An ordinary signal at the start; from about 165 s a regular oscillation on the channels of C3 and some others, near 5 Hz and later faster | Nothing, for the same reason |
+
+- **The regular oscillation of cluster 84 is of technical origin.** Its amplitude is constant, it sits on one electrode, its frequency changes in steps, and it starts and stops within a second. What produces it I do not know; a stimulation procedure is a guess. In the spectrum of a channel it gives lines 30 dB above their neighbors on all channels. No other recording has a line above 12 dB on three channels, and the next ones in that list are `gped` recordings with a line at 2 to 3 Hz from their periodic discharges (post hoc). So a limit of 15 dB separates these two recordings, and a limit near 10 dB would remove patients with periodic discharges.
+- **The rule of the loud segments needs an absolute level** (post hoc). The level of a segment in microvolts is the RMS of the study input times the scale of its channel, as a median over the channels. Over the corpus it is 7.4 µV at the median and 20 µV at the 95th percentile. Of the 537 loud segments, 40% are below 20 µV and 21% below 10 µV. Most of them belong to `f3ee33aa`.
+
+| Rule | Segments | Recordings | Of `f3ee33aa` | Of `a1848558` | Of `dbd0ab66` |
+|---|---|---|---|---|---|
+| Relative: above 3 units (adopted) | 537 (1.6%) | 98 | 108 | 143 | 21 |
+| Relative, and above 10 µV | 423 (1.3%) | 96 | 0 | 143 | 21 |
+| Relative, and above 20 µV | 324 (1.0%) | 69 | 0 | 141 | 21 |
+| Relative, and above 30 µV | 250 (0.7%) | 45 | 0 | 126 | 21 |
+| Absolute alone: above 50 µV | 217 (0.6%) | 33 | 0 | 101 | 18 |
+
+No variant removes a segment with a spike, `gped` or `pled` mark. An absolute limit alone at 30 µV would remove one segment with a spike mark and one with a `gped` mark, and up to 97% of one recording, so it is the worse rule.
+
+- **Segments with almost no signal** (post hoc). 381 segments (1.1%) have a level below 2 µV, and ten recordings hold 99% of them: `f3ee33aa` (149), `78ad874d` of cluster 49 (96), `a1848558` (84) and `2a637e3c` of cluster 20 (all its 34 segments, median 0.65 µV). The study input divides by the scale of the recording, so a model sees this noise at the size of an EEG. I do not propose a rule: in `a1848558` these segments lie between the repeated complexes, and a very low level can be the state of the brain and not a defect.
+- **A recording with background marks only is not free of patterns.** `a1848558` holds 176 background rows and 6 artifact rows, and its unmarked signal shows repeated complexes over a very low level and a rhythmic activity that grows. If a clinical reader confirms this, the recordings of the patients with background marks only are no clean negatives for the epileptiform classes. The scan of the Events corpus protocol took its alarm threshold from such recordings.
+- **A defect of the build:** the rest at the end of a recording that is shorter than one segment is kept with no check. In `a1848558` these last 4 s hold the square pulses.
+
+**What I propose, as decisions of the user.** (1) The rule of the loud segments gets a second condition: a level above 20 µV. The value is the 95th percentile of all segments, and I chose it after this read, so it is post hoc. (2) The two recordings `f25e28f9` and `0b1e1fbf` are left out by name, like `b2c6041f`. (3) The rest at the end of a recording is read as a segment of its own. (4) No rule for the segments with almost no signal.
+
+### Amended removal rules (decision of the user, 2026-12-16)
+
+The user adopted two of the four proposals above. The two others stay open: the rest at the end of a recording is still kept with no check, and there is no rule for the segments with almost no signal.
+
+| Rule | Before | Now |
+|---|---|---|
+| Recordings left out by name | `b2c6041f` | `b2c6041f`, `f25e28f9`, `0b1e1fbf` |
+| Loud segment | Median channel RMS above 3 robust units | The same, and a level above 20 µV |
+
+The level of a segment is the median over the channels of its RMS in microvolts: the RMS of the study input times the scale of the channel (`segment_level`). `collect` and `traces` take `--min-loud-level-uv`; it needs `--max-segment-rms`. `segments.npz` now holds the level of every segment (`level_uv`). The value of 20 µV is the 95th percentile of the level over all segments of run 002, chosen after the traces were read, so it is a post-hoc choice.
+
+**Expected for the next run, stated before it:** 336 recordings read; 324 loud segments in 69 recordings (I applied the new rule function to the stored segment table of run 002 and got these counts); no loud segment in `f3ee33aa`, 141 in `a1848558` and 21 in `dbd0ab66`; no event with a spike, `gped`, `pled` or eye-movement mark left out.
+
+```bash
+PYTHONPATH="$PWD/src" python -m pytest -q tests/test_explore_tuev.py
+
+PYTHONPATH="$PWD/src" nohup python scripts/explore_tuev.py collect \
+  --root "$DATA_DIR/v2.0.1/edf" --manifest artifacts/tuev-manifest-clip50-001 \
+  --output artifacts/tuev-exploration-003 \
+  --exclude-recording b2c6041f --exclude-recording f25e28f9 --exclude-recording 0b1e1fbf \
+  --max-segment-rms 3 --min-loud-level-uv 20 > exploration-003.log 2>&1 &
+PYTHONPATH="$PWD/src" python scripts/explore_tuev.py render \
+  --input artifacts/tuev-exploration-003 --output artifacts/tuev-exploration-003-figures
 ```
 
 **Limits.** The gallery holds 48 events per class, so the reads of width, similarity and repetition rest on 48 events for `gped` and `pled`. The displaced control is no clean background for the periodic classes, as the measures themselves show. The cluster of a patient and its class are confounded, so every difference between classes at the level of a recording can be a difference between patients. All post-hoc reads were chosen after the figures.

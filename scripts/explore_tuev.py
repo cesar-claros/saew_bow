@@ -24,7 +24,9 @@ copied directory.
 Two removal rules can be set for ``collect``, and both are off by default:
 ``--exclude-recording`` leaves a recording out, and ``--max-segment-rms`` leaves
 out the segments of 10 s whose median channel RMS in the study input is above
-the limit. Both use the signal only, and no annotation.
+the limit. With ``--min-loud-level-uv``, such a segment must also have a level
+above that value in microvolts, so that an ordinary signal in an almost flat
+recording is not left out. All of them use the signal only, and no annotation.
 
 ``traces`` stores windows of chosen recordings, also where no mark is, and
 ``render-traces`` draws them. They show what the rule of the loud segments
@@ -226,13 +228,16 @@ def collect(
     seed: int,
     exclude: list[str] | None = None,
     max_segment_rms: float | None = None,
+    min_loud_level_uv: float | None = None,
 ) -> dict[str, Any]:
     """Read the training recordings and write the tables and arrays of the analysis to ``output``.
 
     Two removal rules, both off by default. ``exclude`` names recordings (by a
     prefix of their ID) that the analysis leaves out. ``max_segment_rms`` leaves out
     the loud segments of 10 s: those whose median over the channels of the RMS of
-    the study input is above the limit. The scale of a recording stays that of the
+    the study input is above the limit. With ``min_loud_level_uv``, such a segment is
+    left out only if its level (the median over the channels of the RMS in
+    microvolts) is also above that value. The scale of a recording stays that of the
     manifest, from all its samples. The spectra, the quality measures of a channel,
     the events, the controls and the gallery then use the kept signal only. The
     segment table keeps every segment with a ``loud`` flag.
@@ -276,6 +281,8 @@ def collect(
     )
     if max_segment_rms is not None and not max_segment_rms > 0:
         raise ValueError("the limit of the segment RMS must be positive")
+    if min_loud_level_uv is not None and (max_segment_rms is None or not min_loud_level_uv > 0):
+        raise ValueError("the level of a loud segment must be positive and needs the limit of the segment RMS")
     excluded = resolve_recordings(list(exclude or []), [r.recording_id for r in training])
     allowed = [r for r in training if r.recording_id not in excluded]
     chosen = allowed[:limit] if limit > 0 else allowed
@@ -342,6 +349,7 @@ def collect(
     segment_recording: list[NDArray[np.int32]] = []
     segment_start: list[NDArray[np.float32]] = []
     segment_loud: list[NDArray[np.bool_]] = []
+    segment_level: list[NDArray[np.float32]] = []
     recording_ids: list[str] = []
     without_signal: list[str] = []
     removed: dict[str, int] = {}
@@ -355,7 +363,13 @@ def collect(
         scaled = (band - center[:, None]) / scale[:, None]
         model = np.clip(scaled, -clip, clip)
         rms, peak = measures.segment_measures(model, sfreq)
-        loud = measures.loud_segments(rms, max_segment_rms) if max_segment_rms is not None else np.zeros(len(rms), bool)
+        level_uv = measures.segment_level(rms, scale) * 1e6
+        if max_segment_rms is None:
+            loud = np.zeros(len(rms), dtype=bool)
+        elif min_loud_level_uv is None:
+            loud = measures.loud_segments(rms, max_segment_rms)
+        else:
+            loud = measures.loud_segments(rms, max_segment_rms, level_uv, min_loud_level_uv)
         keep = measures.keep_mask(model.shape[1], loud, sfreq) if loud.any() else None
         if keep is not None and int(keep.sum()) < 2 * piece:
             without_signal.append(recording.recording_id)
@@ -389,6 +403,7 @@ def collect(
         segment_recording.append(np.full(rms.shape[0], index_of_recording, dtype=np.int32))
         segment_start.append((np.arange(rms.shape[0]) * measures.SEGMENT_SECONDS).astype(np.float32))
         segment_loud.append(loud)
+        segment_level.append(level_uv.astype(np.float32))
 
         for index, channel in enumerate(config.channels):
             row_out: dict[str, Any] = {
@@ -496,6 +511,7 @@ def collect(
         recording=np.concatenate(segment_recording),
         start_seconds=np.concatenate(segment_start),
         loud=all_loud,
+        level_uv=np.concatenate(segment_level),
     )
     np.savez_compressed(
         output / "gallery.npz",
@@ -514,6 +530,7 @@ def collect(
         "rules": {
             "excluded_recordings": sorted(excluded),
             "max_segment_rms": max_segment_rms,
+            "min_loud_level_uv": min_loud_level_uv,
             "recordings_without_kept_signal": without_signal,
             "loud_segments": int(all_loud.sum()),
             "loud_share": float(all_loud.mean()) if all_loud.size else 0.0,
@@ -1046,13 +1063,15 @@ def traces(
     window_seconds: float,
     count: int,
     max_segment_rms: float,
+    min_loud_level_uv: float | None = None,
 ) -> dict[str, Any]:
     """Store windows of chosen training recordings, to see signal that holds no mark.
 
     For every recording that a prefix names, the windows start at the times ``at``
     (in seconds). With no time, ``count`` windows are chosen by the energy of the
     study input alone: half around segments that the rule of the loud segments
-    leaves out at ``max_segment_rms``, and half around segments that it keeps,
+    leaves out at ``max_segment_rms`` (and ``min_loud_level_uv``, when given), and half
+    around segments that it keeps,
     each spread over the recording (``eeg_compare.eda.measures.choose_windows``).
     A window that would leave the recording is moved inside it.
 
@@ -1083,6 +1102,8 @@ def traces(
         raise ValueError("the output must be a new directory outside the manifest directory")
     if not prefixes or not window_seconds > 0 or not max_segment_rms > 0:
         raise ValueError("the traces need a recording, a positive window and a positive limit")
+    if min_loud_level_uv is not None and not min_loud_level_uv > 0:
+        raise ValueError("the level of a loud segment must be positive")
     manifest = load_manifest(manifest_dir)
     TUEVReader(root, manifest)  # refuses a manifest of another configuration or runtime
     config = manifest.config.preprocessing
@@ -1114,7 +1135,11 @@ def traces(
         center, scale = measures.robust_scale(band)
         model = np.clip((band - center[:, None]) / scale[:, None], -clip, clip)
         rms, _ = measures.segment_measures(model, sfreq)
-        loud = measures.loud_segments(rms, max_segment_rms)
+        if min_loud_level_uv is None:
+            loud = measures.loud_segments(rms, max_segment_rms)
+        else:
+            trace_level = measures.segment_level(rms, scale) * 1e6
+            loud = measures.loud_segments(rms, max_segment_rms, trace_level, min_loud_level_uv)
         keep = measures.keep_mask(model.shape[1], loud, sfreq)
         del model
         intervals = [
@@ -1184,6 +1209,7 @@ def traces(
         "segment_seconds": measures.SEGMENT_SECONDS,
         "window_seconds": window_seconds,
         "max_segment_rms": max_segment_rms,
+        "min_loud_level_uv": min_loud_level_uv,
         "times_given": list(at),
         "recordings": recordings,
     }
@@ -1304,6 +1330,9 @@ def main(argv: list[str] | None = None) -> int:
     first.add_argument(
         "--max-segment-rms", type=float, default=None, help="Leave out 10 s segments above this median channel RMS"
     )
+    first.add_argument(
+        "--min-loud-level-uv", type=float, default=None, help="A loud segment must also be above this level (uV)"
+    )
     second = commands.add_parser("render", help="Draw the figures from a directory of collect (no signal)")
     second.add_argument("--input", type=Path, required=True, help="A directory that collect wrote")
     second.add_argument("--output", type=Path, required=True, help="New directory for the figures")
@@ -1319,6 +1348,9 @@ def main(argv: list[str] | None = None) -> int:
     third.add_argument("--window-seconds", type=float, default=TRACE_SECONDS, help="Length of a window")
     third.add_argument("--count", type=int, default=TRACE_WINDOWS, help="Windows of a recording when no time is given")
     third.add_argument("--max-segment-rms", type=float, default=3.0, help="Limit of the rule of the loud segments")
+    third.add_argument(
+        "--min-loud-level-uv", type=float, default=None, help="A loud segment must also be above this level (uV)"
+    )
     fourth = commands.add_parser("render-traces", help="Draw the windows of a directory of traces (no signal)")
     fourth.add_argument("--input", type=Path, required=True, help="A directory that traces wrote")
     fourth.add_argument("--output", type=Path, required=True, help="New directory for the figures")
@@ -1335,6 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.seed,
                 args.exclude_recording,
                 args.max_segment_rms,
+                args.min_loud_level_uv,
             )
             sys.stdout.write(json.dumps(_json_safe(metadata), indent=2) + "\n")
         elif args.command == "traces":
@@ -1347,6 +1380,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.window_seconds,
                 args.count,
                 args.max_segment_rms,
+                args.min_loud_level_uv,
             )
             sys.stdout.write(json.dumps(_json_safe(metadata), indent=2) + "\n")
         elif args.command == "render-traces":

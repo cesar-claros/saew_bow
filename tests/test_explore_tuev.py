@@ -524,3 +524,73 @@ def test_traces_show_what_the_rule_leaves_out(
     prefix = ids["train/record-1.edf"][:8]
     assert (figures / f"traces_{prefix}_wide.png").is_file() and (figures / f"traces_{prefix}_model.png").is_file()
     assert script.main(["render-traces", "--input", str(output), "--output", str(figures)]) == 2
+
+
+def test_a_loud_segment_can_need_a_level_of_its_own() -> None:
+    rms = np.array([[1.0, 1.0, 5.0], [4.0, 4.0, 0.1], [4.0, 4.0, 4.0]])
+    assert measures.segment_level(rms, np.array([2.0, 2.0, 2.0])).tolist() == [2.0, 8.0, 8.0]
+    assert measures.segment_level(np.zeros((0, 3)), np.ones(3)).shape == (0,)
+    level = np.array([10.0, 40.0, 15.0])
+    assert measures.loud_segments(rms, 3.0).tolist() == [False, True, True]
+    assert measures.loud_segments(rms, 3.0, level, 20.0).tolist() == [False, True, False]
+    assert measures.loud_segments(rms, 3.0, level, 50.0).tolist() == [False, False, False]
+    assert measures.loud_segments(rms, 3.0, 100.0 * level, 20.0).tolist() == [False, True, True], (
+        "never more than before"
+    )
+    for arguments in ((level, None), (None, 20.0)):
+        with pytest.raises(ValueError, match="come together"):
+            measures.loud_segments(rms, 3.0, *arguments)
+    with pytest.raises(ValueError, match="one level per segment"):
+        measures.loud_segments(rms, 3.0, level[:2], 20.0)
+    with pytest.raises(ValueError, match="one scale per channel"):
+        measures.segment_level(rms, np.ones(2))
+
+
+def test_collect_and_traces_use_the_level_condition(
+    script: SimpleNamespace, corpus_files: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from eeg_compare.data.manifest import load_manifest
+
+    root, identities = corpus_files
+    config = PipelineConfig(
+        preprocessing=PreprocessingConfig(
+            input_mode="bipolar",
+            highpass_hz=None,
+            notch_hz=(),
+            lowpass_hz=30.0,
+            normalization="mad",
+            normalization_scope="recording",
+            clip=50.0,
+        ),
+        splits=SplitConfig(n_folds=3),
+    )
+    build_manifest(CorpusLayout(root, "synthetic"), identities, config, tmp_path / "scaled")
+    ids = {r.edf_path: r.recording_id for r in load_manifest(tmp_path / "scaled").recordings}
+    monkeypatch.setattr("eeg_compare.data.recordings.read_recording", _loud_signal)
+    common = ["collect", "--root", str(root), "--manifest", str(tmp_path / "scaled")]
+
+    low = tmp_path / "low"
+    assert script.main([*common, "--output", str(low), "--max-segment-rms", "3", "--min-loud-level-uv", "100"]) == 0
+    found = json.loads((low / "metadata.json").read_text())["rules"]
+    assert found["loud_segments"] == 1 and found["min_loud_level_uv"] == 100.0
+    segments = np.load(low / "segments.npz")
+    assert segments["level_uv"].shape == (6,) and 100.0 < segments["level_uv"][segments["loud"]][0] < 200.0
+    assert segments["level_uv"][~segments["loud"]].max() < 30.0, "the ordinary segments are far below the limit"
+
+    high = tmp_path / "high"
+    assert script.main([*common, "--output", str(high), "--max-segment-rms", "3", "--min-loud-level-uv", "200"]) == 0
+    metadata = json.loads((high / "metadata.json").read_text())
+    assert metadata["rules"]["loud_segments"] == 0 and metadata["rules"]["examples_in_loud_segments"] == {}
+    assert metadata["events"] == 18, "a segment below the level is not left out"
+
+    alone = [*common, "--output", str(tmp_path / "alone"), "--min-loud-level-uv", "20"]
+    assert script.main(alone) == 2 and not (tmp_path / "alone").exists(), "the level needs the limit of the RMS"
+    negative = [*common, "--output", str(tmp_path / "alone"), "--max-segment-rms", "3", "--min-loud-level-uv", "0"]
+    assert script.main(negative) == 2
+
+    shown = ["traces", "--root", str(root), "--manifest", str(tmp_path / "scaled"), "--window-seconds", "10"]
+    shown += ["--recording", ids["train/record-1.edf"][:16], "--count", "2", "--min-loud-level-uv", "200"]
+    assert script.main([*shown, "--output", str(tmp_path / "traces")]) == 0
+    table = pl.read_parquet(tmp_path / "traces" / "traces.parquet")
+    assert table["left_out_share"].to_list() == [0.0, 0.0]
+    assert json.loads((tmp_path / "traces" / "metadata.json").read_text())["min_loud_level_uv"] == 200.0
